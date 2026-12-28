@@ -21,6 +21,17 @@
   window.addEventListener('scroll', onScroll, { passive: true });
   onScroll();
 
+  /* ---------- Download: the zip downloads without leaving the page, which moves to what to do with it ---------- */
+  document.querySelectorAll('.js-download').forEach(function (a) {
+    a.addEventListener('click', function (e) {
+      if (e.ctrlKey || e.shiftKey || e.metaKey || e.altKey) return; // opened elsewhere: stay here
+      // offsetTop, not where it is drawn now: the section still slides up as it appears
+      var top = -parseFloat(getComputedStyle(document.documentElement).scrollPaddingTop) || 0;
+      for (var el = document.querySelector('#download h2'); el; el = el.offsetParent) top += el.offsetTop;
+      window.scrollTo({ top: top, behavior: reduceMotion ? 'auto' : 'smooth' });
+    });
+  });
+
   /* ---------- Reveal on scroll ---------- */
   var reveals = document.querySelectorAll('.reveal');
   if ('IntersectionObserver' in window && !reduceMotion) {
