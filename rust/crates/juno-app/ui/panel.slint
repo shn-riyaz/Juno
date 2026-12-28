@@ -33,6 +33,9 @@ export struct Preview {
     text: string,
     badge: string,
     badge-color: color,
+    media: bool,          // a picture or video: the card keeps room for it while it loads
+    has-picture: bool,
+    picture: image,       // already at the size it is drawn, in screen pixels
 }
 
 // One file an answer cites: its number in the answer, name and place.
@@ -307,6 +310,8 @@ export component Panel inherits Window {
     in property <length> rows-height;
     in property <int> selected: -1;
     in property <Preview> preview;
+    out property <length> picture-width: card.width - 32px;      // the room a picture has in the preview
+    out property <length> picture-height: card.picture-room;
     in property <string> status;          // footer left: "596 files"
     in property <[Hint]> hints: [{ key: "↵", symbol: true, label: "Open" }, { key: "Esc", label: "Close" }];
     in property <string> message;         // an empty state's title ("No results for “…”"); empty: the list shows
@@ -701,11 +706,24 @@ export component Panel inherits Window {
                     border-radius: 12px;
                     background: Theme.card;
                     clip: true;
+                    // a picture has the whole card, or its upper part when there is text to show with it
+                    property <length> picture-room: !preview.media ? 0px : preview.text == "" ? self.height - 24px : 250px;
+                    property <length> text-top: preview.media ? 12px + picture-room + 10px : 12px;
+                    if preview.has-picture: Image {
+                        source: preview.picture;
+                        width: self.source.width * 1phx;
+                        height: self.source.height * 1phx;
+                        x: (parent.width - self.width) / 2;
+                        y: 12px + (card.picture-room - self.height) / 2;
+                        accessible-role: image;
+                        accessible-label: preview.title;
+                    }
                     excerpt := Flickable {
                         x: 16px;
-                        y: 12px;
+                        y: card.text-top;
                         width: parent.width - 32px;
-                        height: parent.height - 24px;
+                        height: max(0px, parent.height - 12px - card.text-top);
+                        visible: preview.text != "";
                         content-height: body-text.preferred-height + 8px;
                         body-text := Text {
                             width: excerpt.width;

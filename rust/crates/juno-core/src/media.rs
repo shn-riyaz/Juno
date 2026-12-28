@@ -260,6 +260,50 @@ pub fn video_keyframes(ffmpeg: &Path, path: &Path, count: usize, width: usize) -
     Ok(found)
 }
 
+/// The frame of a video at ``seconds`` (the first one when the video is shorter), at most ``width`` pixels wide.
+fn frame_at(ffmpeg: &Path, path: &Path, seconds: f64, width: usize) -> Result<Img, String> {
+    let dir = TempDir::new("juno-preview-")?;
+    let target = dir.0.join("frame.png");
+    for start in [seconds.max(0.0), 0.0] {
+        let args: Vec<String> = vec![
+            "-hide_banner".into(),
+            "-loglevel".into(),
+            "error".into(),
+            "-ss".into(),
+            format!("{start:.2}"),
+            "-i".into(),
+            path.to_string_lossy().into_owned(),
+            "-vf".into(),
+            format!("scale='min(iw,{width})':-2"),
+            "-frames:v".into(),
+            "1".into(),
+            target.to_string_lossy().into_owned(),
+        ];
+        run(ffmpeg, &args, Duration::from_secs(20))?;
+        if let Ok(bytes) = std::fs::read(&target) {
+            return decode(&bytes);
+        }
+    }
+    Err("No frame could be read from this video".into())
+}
+
+/// What the panel's preview shows of a file: the picture, or a video's frame at ``seconds``. Shrunk to fit ``width`` x
+/// ``height`` pixels, never enlarged.
+pub fn preview(home: &Path, path: &Path, seconds: f64, width: usize, height: usize) -> Result<Img, String> {
+    let suffix = crate::extract::suffix(&path.to_string_lossy());
+    let picture = if crate::extract::VIDEO_SUFFIXES.contains(&suffix.as_str()) {
+        frame_at(&ffmpeg(home).ok_or("Reading videos needs ffmpeg")?, path, seconds, width)?
+    } else {
+        open_picture(path)?
+    };
+    let scale = (width as f64 / picture.w as f64).min(height as f64 / picture.h as f64);
+    if scale >= 1.0 {
+        return Ok(picture);
+    }
+    let side = |n: usize| ((n as f64 * scale).round() as usize).max(1);
+    Ok(vision::pil_resize_reducing(&picture, side(picture.w), side(picture.h)))
+}
+
 /// The pictures the picture layer embeds for one file, with their locations (_picture_frames in Python): the
 /// picture, up to 8 keyframes of a video, or the given pages of a PDF, each at most ``side`` pixels on its longest side.
 pub fn picture_frames(home: &Path, path: &str, pages: &[i64], side: usize) -> Result<Vec<(serde_json::Map<String, serde_json::Value>, Img)>, String> {
@@ -317,5 +361,17 @@ mod tests {
         assert!(same_picture(&b, Some(&a)));
         b.data.iter_mut().take(160 * 90 / 2).for_each(|v| *v = 110);
         assert!(!same_picture(&b, Some(&a)));
+    }
+
+    #[test]
+    fn preview_fits_and_never_enlarges() {
+        let dir = TempDir::new("juno-preview-test-").unwrap();
+        let path = dir.0.join("wide.png");
+        image::RgbImage::from_pixel(400, 100, image::Rgb([200, 40, 40])).save(&path).unwrap();
+        let size = |w, h| preview(&dir.0, &path, 0.0, w, h).map(|p| (p.w, p.h, p.c)).unwrap();
+        assert_eq!(size(200, 200), (200, 50, 3)); // the width decides
+        assert_eq!(size(400, 25), (100, 25, 3)); // the height decides
+        assert_eq!(size(800, 800), (400, 100, 3)); // small enough already
+        assert!(preview(&dir.0, &dir.0.join("missing.png"), 0.0, 200, 200).is_err());
     }
 }

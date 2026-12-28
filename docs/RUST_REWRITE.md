@@ -32,11 +32,11 @@ Each milestone ends with a parity check against the Python app on the benchmark 
    rule, per-file cap, weak matches, snippets, location labels, folders. `juno-cli search` prints the results as JSON.
    Parity: `rust/parity/search_parity.py` runs both on many queries and compares result lists.
 2. **The panel (done, first cut).** `crates/juno-app` (`juno.exe`): search bar, results in the Python panel's
-   sections, preview with the file's text, footer, empty states and weaker matches; the quiet look in dark and light
-   (following settings.json `theme`); the shortcut from settings, tray icon, open / show in folder; searches on a
-   worker thread. `juno --snapshot DIR` draws every state in both themes; `juno --measure FILE` times start-up.
-   Still to come in later milestones: filter chips, the shell's file icons and picture thumbnails, query words
-   highlighted in the preview, the Ask and Settings buttons.
+   sections, preview with the file's text and its picture (a video's frame at the match), footer, empty states and
+   weaker matches; the quiet look in dark and light (following settings.json `theme`); the shortcut from settings,
+   tray icon, open / show in folder; searches on a worker thread. `juno --snapshot DIR` draws every state in both
+   themes; `juno --measure FILE` times start-up. Still to come in later milestones: filter chips, the shell's file
+   icons, query words highlighted in the preview, the Ask and Settings buttons.
 3. **Indexing (done: names and text).** `juno-core::indexer` (`juno-rs index`) does layers 1 and 2 of
    `Index.update`: the folder walk with the same skip rules, change detection, names first, then the text of new and
    changed files read on worker threads (one MuPDF context per thread) and written in order: the same rows, location

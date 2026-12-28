@@ -53,6 +53,20 @@ enum Job {
     Refresh,
 }
 
+/// A picture or video frame for the preview: what to show, and the most room it has in screen pixels.
+struct PictureJob {
+    shown: Pictured,
+    width: usize,
+    height: usize,
+}
+
+/// A picture, or a video at a moment (in milliseconds).
+#[derive(Clone, PartialEq)]
+struct Pictured {
+    path: String,
+    moment: u64,
+}
+
 #[derive(Default)]
 struct State {
     generation: u64,
@@ -68,6 +82,9 @@ struct State {
     presented: u64,
     open: bool,
     jobs: Option<mpsc::Sender<Job>>,
+    pictures: Option<mpsc::Sender<PictureJob>>,
+    /// The picture the preview shows or waits for.
+    pictured: Option<Pictured>,
     /// The data folder whose star.json decides on offer_star (none in snapshots and measurements).
     star_home: Option<PathBuf>,
 }
@@ -164,6 +181,17 @@ fn worker(settings: Settings, jobs: mpsc::Receiver<Job>, meaning: Option<mpsc::S
     }
 }
 
+/// Reads the preview's pictures and video frames, on a thread of its own: a large photo or a slow video never holds up
+/// a search. When the selection moves faster than pictures load, only the newest is read.
+fn picture_thread(home: PathBuf, jobs: mpsc::Receiver<PictureJob>, ui: slint::Weak<Panel>) {
+    while let Ok(first) = jobs.recv() {
+        let PictureJob { shown, width, height } = jobs.try_iter().last().unwrap_or(first);
+        let picture = juno_core::media::preview(&home, shown.path.as_ref(), shown.moment as f64 / 1000.0, width, height)
+            .map(|p| slint::SharedPixelBuffer::<slint::Rgb8Pixel>::clone_from_slice(&p.data, p.w as u32, p.h as u32));
+        let _ = ui.upgrade_in_event_loop(move |ui| show_picture(&ui, &shown, picture.ok()));
+    }
+}
+
 /// Asks the search server for each query's vector (only the newest of those waiting) and hands it to the worker.
 /// Starts or finds the server first, so the first search after launch rarely waits for it. Settings are read at each
 /// query: search by meaning turned off answers at once without a vector, and a search model downloaded while Juno
@@ -231,6 +259,14 @@ fn subtitle(result: &SearchResult) -> String {
 const IMAGES: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff"];
 const VIDEOS: &[&str] = &["mp4", "mkv", "mov", "avi", "webm", "m4v", "wmv", "mpeg", "mpg"];
 const GROUPS: [&str; 6] = ["Documents", "PDF Documents", "Presentations", "Spreadsheets", "Images", "Videos"];
+
+/// What the preview can draw of a result: a picture, or a video at the moment that matched.
+fn pictured(result: &SearchResult) -> Option<Pictured> {
+    let kind = result.file_type.to_lowercase();
+    let seconds = result.loc.get("seconds").and_then(|s| s.as_f64()).unwrap_or(0.0);
+    (IMAGES.contains(&kind.as_str()) || VIDEOS.contains(&kind.as_str()))
+        .then(|| Pictured { path: result.path.clone(), moment: (seconds.max(0.0) * 1000.0) as u64 })
+}
 
 fn group(file_type: &str) -> &'static str {
     match file_type {
@@ -391,6 +427,7 @@ fn present(ui: &Panel, fresh: bool) {
         None => {
             ui.set_selected(-1);
             ui.set_preview(Preview::default());
+            STATE.with_borrow_mut(|s| s.pictured = None);
         }
     }
 }
@@ -404,19 +441,29 @@ fn choose(ui: &Panel, item: i32) {
         s.selected = item;
         s.excerpt_generation += 1;
         let result = s.shown[item as usize].clone();
-        Some((result, s.places[item as usize], s.excerpt_generation))
+        let picture = pictured(&result);
+        let same = picture.is_some() && s.pictured == picture; // the list was updated: its picture stays
+        if !same {
+            s.pictured = None;
+        }
+        Some((result, s.places[item as usize], s.excerpt_generation, picture.is_some(), same))
     });
-    let Some((result, (top, bottom), generation)) = picked else { return };
+    let Some((result, (top, bottom), generation, media, same)) = picked else { return };
     ui.set_selected(item);
     ui.invoke_show_row(top, bottom);
     let (label, tint) = badge(&result.file_type);
+    let before = ui.get_preview();
     ui.set_preview(Preview {
         shown: true,
         title: result.filename.clone().into(),
         meta: meta(&result).into(),
-        text: ui.get_preview().text, // kept until the new text is read (a few ms): no flash of an empty card
+        // kept until the new text is read (a few ms): no flash of an empty card
+        text: if media && !same { SharedString::default() } else { before.text },
         badge: label,
         badge_color: tint,
+        media: media && (!same || before.media),
+        has_picture: same && before.has_picture,
+        picture: if same { before.picture } else { slint::Image::default() },
     });
     send(Job::Excerpt(generation, result.path.clone(), result.segment_id));
 }
@@ -426,6 +473,7 @@ fn show_excerpt(ui: &Panel, generation: u64, text: Result<Excerpt, String>) {
         return;
     }
     let mut preview = ui.get_preview();
+    let readable = text.is_ok(); // still a file in a tracked folder
     preview.text = match text {
         Ok(excerpt) => {
             let mut text = excerpt.text.trim().to_string();
@@ -436,6 +484,39 @@ fn show_excerpt(ui: &Panel, generation: u64, text: Result<Excerpt, String>) {
         }
         Err(error) => error.into(),
     };
+    preview.media &= readable;
+    ui.set_preview(preview);
+    if readable {
+        ask_picture(ui);
+    }
+}
+
+/// Asks for the selected result's picture, sized to the room the preview has now that its text is known.
+fn ask_picture(ui: &Panel) {
+    let scale = ui.window().scale_factor();
+    let pixels = |length: f32| (length * scale).floor().max(1.0) as usize;
+    let (width, height) = (pixels(ui.get_picture_width()), pixels(ui.get_picture_height()));
+    STATE.with_borrow_mut(|s| {
+        let Some(wanted) = s.shown.get(s.selected.max(0) as usize).and_then(pictured) else { return };
+        if s.pictured.as_ref() == Some(&wanted) {
+            return;
+        }
+        s.pictured = Some(wanted.clone());
+        if let Some(pictures) = &s.pictures {
+            let _ = pictures.send(PictureJob { shown: wanted, width, height });
+        }
+    });
+}
+
+/// Puts a picture in the preview if it is still the one wanted. None (it could not be read): only the text shows.
+fn show_picture(ui: &Panel, shown: &Pictured, picture: Option<slint::SharedPixelBuffer<slint::Rgb8Pixel>>) {
+    if STATE.with_borrow(|s| s.pictured.as_ref() != Some(shown)) {
+        return;
+    }
+    let mut preview = ui.get_preview();
+    preview.media = picture.is_some();
+    preview.has_picture = picture.is_some();
+    preview.picture = picture.map(slint::Image::from_rgb8).unwrap_or_default();
     ui.set_preview(preview);
 }
 
@@ -915,6 +996,13 @@ fn main() {
         let settings = settings.clone();
         let weak = ui.as_weak();
         std::thread::Builder::new().name("search".into()).spawn(move || worker(settings, inbox, meaning, weak)).expect("search thread");
+    }
+
+    {
+        let (pictures, waiting) = mpsc::channel();
+        STATE.with_borrow_mut(|s| s.pictures = Some(pictures));
+        let (home, weak) = (home.clone(), ui.as_weak());
+        std::thread::Builder::new().name("pictures".into()).spawn(move || picture_thread(home, waiting, weak)).expect("picture thread");
     }
 
     if snapshot.is_none() && measure.is_none() {
