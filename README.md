@@ -280,7 +280,8 @@ if even that does not fit. Change the share with `"memory_limit_percent"` in `se
 ## Use
 
 - **Track folders:** Settings → Folders → Add a folder… (on a Mac: Settings → Tracked folders → Track folder…). New,
-  changed and deleted files are picked up automatically.
+  changed and deleted files are picked up automatically. On Windows the same page shows how far indexing is, and a
+  notification says when files are ready to search.
   For privacy Juno won't track whole drives, your user folder, Windows, Program Files or AppData, and it skips hidden
   files and anything that looks like keys or passwords.
 - **Search:** type, then Enter to open.
