@@ -130,7 +130,7 @@
   /* Downloads: GitHub counts them for every file of a release (Windows and macOS, from here or from GitHub), so nothing
      about visitors is collected. A file deleted from a release takes its count with it: add it to DELETED first.
      Hidden until SHOW_DOWNLOADS is true; add ?downloads to the address to see it before that. */
-  var SHOW_DOWNLOADS = false;
+  var SHOW_DOWNLOADS = true;
   var DELETED = 0;
   var COUNTED = /^Juno-.*\.(zip|dmg)$/;
   function countDownloads(releases) {
