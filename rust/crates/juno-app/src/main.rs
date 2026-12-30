@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 
 use juno_core::embed::{Embedder, Ready};
 use juno_core::runtime::Runtime;
-use juno_core::{data_home, Excerpt, Index, SearchOptions, SearchResult, Settings};
+use juno_core::{data_home, Excerpt, LiveIndex, SearchOptions, SearchResult, Settings};
 use regex::Regex;
 use slint::winit_030::{winit, WinitWindowAccessor, EventResult};
 use slint::{Color, ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel};
@@ -49,7 +49,7 @@ enum Job {
     /// A query's vector (or why there is none), from the meaning thread.
     Meaning(u64, String, Result<Vec<f32>, String>),
     Excerpt(u64, String, i64),
-    /// An indexing run finished: open the index if it was not there yet, and count its files again.
+    /// An indexing run finished: count the index's files again.
     Refresh,
 }
 
@@ -107,16 +107,16 @@ fn send(job: Job) {
 
 /// Runs searches and reads excerpts off the UI thread. When the user types faster than search, only the newest
 /// query is run. ``meaning``: where queries go for their vectors (None: meaning search is off or unavailable).
-fn worker(settings: Settings, jobs: mpsc::Receiver<Job>, meaning: Option<mpsc::Sender<(u64, String)>>, ui: slint::Weak<Panel>) {
-    let mut index = Index::open(&settings);
-    let count = |index: &Result<Index, _>| match index {
+fn worker(home: PathBuf, jobs: mpsc::Receiver<Job>, meaning: Option<mpsc::Sender<(u64, String)>>, ui: slint::Weak<Panel>) {
+    let mut index = LiveIndex::new(&home);
+    let count = |index: &mut LiveIndex| match index.get() {
         Ok(index) => {
             let n = index.file_count();
             format!("{n} file{}", if n == 1 { "" } else { "s" })
         }
         Err(_) => String::new(),
     };
-    let status = count(&index);
+    let status = count(&mut index);
     let _ = ui.upgrade_in_event_loop(move |ui| ui.set_status(status.into()));
     let options = SearchOptions { limit: LIMIT, include_weak: true, ..SearchOptions::default() };
     let mut latest = 0u64;
@@ -131,10 +131,7 @@ fn worker(settings: Settings, jobs: mpsc::Receiver<Job>, meaning: Option<mpsc::S
             }
         }
         if refresh {
-            if index.is_err() {
-                index = Index::open(&settings);
-            }
-            let status = count(&index);
+            let status = count(&mut index);
             let _ = ui.upgrade_in_event_loop(move |ui| {
                 if !INDEXING.with(Cell::get) {
                     ui.set_status(status.into());
@@ -143,7 +140,7 @@ fn worker(settings: Settings, jobs: mpsc::Receiver<Job>, meaning: Option<mpsc::S
         }
         if let Some(Job::Search(generation, query)) = search {
             latest = generation;
-            let found = match &index {
+            let found = match index.get() {
                 Ok(index) => index.search(&query, &options, None).map_err(|e| e.to_string()),
                 Err(error) => Err(error.to_string()),
             };
@@ -164,7 +161,7 @@ fn worker(settings: Settings, jobs: mpsc::Receiver<Job>, meaning: Option<mpsc::S
         if let Some(Job::Meaning(generation, query, vector)) = vector {
             if generation == latest {
                 let ready = Ready { query: query.clone(), vector };
-                let found = match &index {
+                let found = match index.get() {
                     Ok(index) => index.search(&query, &options, Some(&ready)).map_err(|e| e.to_string()),
                     Err(error) => Err(error.to_string()),
                 };
@@ -172,7 +169,7 @@ fn worker(settings: Settings, jobs: mpsc::Receiver<Job>, meaning: Option<mpsc::S
             }
         }
         if let Some(Job::Excerpt(generation, path, segment)) = excerpt {
-            let text = match &index {
+            let text = match index.get() {
                 Ok(index) => index.excerpt(&path, Some(segment), EXCERPT_CHARS),
                 Err(error) => Err(error.to_string()),
             };
@@ -541,6 +538,14 @@ fn edited(ui: &Panel, text: &str) {
     send(Job::Search(generation, text.to_string()));
 }
 
+/// After an indexing run: a search that had found nothing is run again, as the run may have brought what it looks for.
+fn look_again(ui: &Panel) {
+    let query = ui.get_query();
+    if !query.trim().is_empty() && !ui.get_in_settings() && !ui.get_in_setup() && STATE.with_borrow(|s| s.shown.is_empty()) {
+        edited(ui, &query);
+    }
+}
+
 // ------------------------------------------------------------------ the window
 
 /// Grows the panel to full height (results, a message) or back to the bar. The window grows at once and shrinks
@@ -795,7 +800,7 @@ fn snapshots(ui: &Panel, folder: PathBuf) {
         ("light", "4_none", "bankers algorithm"),
     ];
     const SETUP_STEPS: [&str; 3] = ["12_setup_folders", "13_setup_models", "14_setup_shortcut"];
-    const PAGES: [&str; 7] = ["7_settings_general", "8_settings_folders", "9_settings_search", "10_settings_ask", "15_settings_tools", "11_settings_advanced", "16_settings_keys"];
+    const PAGES: [&str; 8] = ["7_settings_general", "8_settings_folders", "9_settings_search", "10_settings_ask", "15_settings_tools", "11_settings_advanced", "16_settings_keys", "19_settings_indexing"];
     let steps: Vec<(&str, &str, &str)> =
         steps.into_iter().flat_map(|step| match step.1 {
             "4_none" => {
@@ -825,7 +830,12 @@ fn snapshots(ui: &Panel, folder: PathBuf) {
         if let Some(page) = PAGES.iter().position(|p| *p == name) {
             show_settings(ui, true);
             ui.global::<Prefs>().set_to_keys(page == 6);
-            ui.global::<Prefs>().set_page(page.min(5) as i32);
+            settings_ui::show_indexing(ui, &if page == 7 {
+                indexing::Report::Working(indexing::Working { label: "Reading files", count: "120 of 300".into(), fraction: Some(0.4) })
+            } else {
+                indexing::Report::Done(indexing::Outcome { state: "Up to date · checked at 14:05".into(), notice: None })
+            });
+            ui.global::<Prefs>().set_page(match page { 6 => 5, 7 => 1, page => page as i32 });
             return;
         }
         show_settings(ui, false);
@@ -993,9 +1003,8 @@ fn main() {
         queries
     });
     {
-        let settings = settings.clone();
-        let weak = ui.as_weak();
-        std::thread::Builder::new().name("search".into()).spawn(move || worker(settings, inbox, meaning, weak)).expect("search thread");
+        let (home, weak) = (home.clone(), ui.as_weak());
+        std::thread::Builder::new().name("search".into()).spawn(move || worker(home, inbox, meaning, weak)).expect("search thread");
     }
 
     {
@@ -1274,7 +1283,7 @@ fn main() {
                 let (title, text) = updates::words(&release);
                 #[cfg(windows)]
                 if let Some(window) = tray_window {
-                    if !updates::tray::notify(window as _, &title, &text) {
+                    if !updates::tray::notify(window as _, &title, &text, std::sync::Arc::new(updates::open_page)) {
                         eprintln!("Windows did not show the notice: {title}");
                     }
                 }
@@ -1324,13 +1333,29 @@ fn main() {
     // Indexing: a catch-up after start (after a pause at sign-in), then whenever the tracked folders change.
     let indexing = indexing::Indexing::new(settings.clone(), runtime.clone(), {
         let weak = ui.as_weak();
-        Box::new(move |line: Option<String>| {
-            let done = line.is_none();
+        Box::new(move |report: indexing::Report| {
             let _ = weak.upgrade_in_event_loop(move |ui| {
-                INDEXING.with(|i| i.set(!done));
-                match line {
-                    Some(line) => ui.set_status(format!("● {line}").into()),
-                    None => send(Job::Refresh), // on the UI thread, which holds the worker's queue: the file count again
+                settings_ui::show_indexing(&ui, &report);
+                match report {
+                    indexing::Report::Working(working) => {
+                        INDEXING.set(true);
+                        ui.set_status(format!("● {}", format!("{} {}", working.label, working.count).trim_end()).into());
+                    }
+                    indexing::Report::Done(outcome) => {
+                        INDEXING.set(false);
+                        send(Job::Refresh); // on the UI thread, which holds the worker's queue: the file count again
+                        look_again(&ui);
+                        #[cfg(windows)]
+                        if let (Some(window), Some((title, text))) = (tray_window, outcome.notice) {
+                            let weak = ui.as_weak();
+                            let open = move || {
+                                let _ = weak.upgrade_in_event_loop(|ui| show_panel(&ui));
+                            };
+                            if !updates::tray::notify(window as _, &title, &text, std::sync::Arc::new(open)) {
+                                eprintln!("Windows did not show the notice: {title}");
+                            }
+                        }
+                    }
                 }
             });
         })

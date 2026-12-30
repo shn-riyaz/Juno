@@ -258,6 +258,26 @@ pub fn fill(ui: &Panel) {
     crate::tools_ui::fill(ui);
 }
 
+/// Settings → Folders' progress row: what an indexing run is doing, or how the last one ended.
+pub fn show_indexing(ui: &Panel, report: &crate::indexing::Report) {
+    use crate::indexing::Report;
+    let prefs = ui.global::<Prefs>();
+    match report {
+        Report::Working(working) => {
+            prefs.set_indexing(true);
+            prefs.set_index_label(working.label.into());
+            prefs.set_index_count(working.count.as_str().into());
+            prefs.set_index_fraction(working.fraction.unwrap_or(-1.0));
+        }
+        Report::Done(outcome) => {
+            prefs.set_indexing(false);
+            prefs.set_index_label(outcome.state.as_str().into());
+            prefs.set_index_count("".into());
+            prefs.set_index_fraction(1.0); // the bar fills up, then fades
+        }
+    }
+}
+
 fn duration_text(minutes: i64) -> String {
     if minutes < 60 || minutes % 60 != 0 {
         return format!("{minutes} minutes");

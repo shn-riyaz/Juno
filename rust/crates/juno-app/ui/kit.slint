@@ -77,6 +77,38 @@ export component Toggle inherits Rectangle {
     }
 }
 
+// How far something is: the bar grows smoothly to each new value while a light runs along it, so a slow step still
+// looks alive. Below 0 (not known yet) a short piece slides across instead. ``still`` (Reduce motion): no movement.
+export component ProgressBar inherits Rectangle {
+    in property <float> value;
+    in property <bool> still;
+    property <bool> known: value >= 0;
+    property <float> beat: still ? 0.35 : mod(animation-tick(), 1.6s) / 1.6s;
+    height: 6px;
+    border-radius: 3px;
+    background: Theme.fill;
+    clip: true;
+    fill := Rectangle {
+        x: 0;
+        width: known ? parent.width * clamp(value, 0, 1) : 0px;
+        animate width { duration: still || !known ? 0ms : 400ms; easing: ease-out; }
+        border-radius: 3px;
+        background: Theme.accent;
+        clip: true;
+        if known && !still: Rectangle {
+            x: (root.width + self.width) * beat - self.width;
+            width: 90px;
+            background: @linear-gradient(90deg, #ffffff00 0%, #ffffff70 50%, #ffffff00 100%);
+        }
+    }
+    if !known: Rectangle {
+        x: (root.width + self.width) * beat - self.width;
+        width: root.width * 0.3;
+        border-radius: 3px;
+        background: Theme.accent;
+    }
+}
+
 // A few choices side by side, one of them chosen (a segmented control).
 export component Choice inherits Rectangle {
     in property <[string]> options;

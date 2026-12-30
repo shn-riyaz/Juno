@@ -71,6 +71,9 @@ pub fn words(release: &Release) -> (String, String) {
 pub mod tray {
     //! A notification from the tray icon (Shell_NotifyIconW with NIF_INFO, shown by Windows 10 and 11 as a toast),
     //! and a click on it (NIN_BALLOONUSERCLICK, which tray-icon's window passes over: its window procedure is wrapped).
+    //! The indexing notices (indexing.rs) are shown from here too.
+
+    use std::sync::{Arc, Mutex};
 
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::UI::Shell::{Shell_NotifyIconW, NIF_INFO, NIIF_USER, NIM_MODIFY, NOTIFYICONDATAW};
@@ -85,9 +88,16 @@ pub mod tray {
 
     static mut PREVIOUS: WNDPROC = None;
 
+    pub type Clicked = Arc<dyn Fn() + Send + Sync>;
+    /// What a click on the notification shown last does.
+    static CLICKED: Mutex<Option<Clicked>> = Mutex::new(None);
+
     unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         if message == TRAY_MESSAGE && (lparam as u32 & 0xffff) == NIN_BALLOONUSERCLICK {
-            super::open_page();
+            let clicked = CLICKED.lock().unwrap().clone();
+            if let Some(clicked) = clicked {
+                clicked();
+            }
         }
         unsafe { CallWindowProcW(PREVIOUS, hwnd, message, wparam, lparam) }
     }
@@ -108,8 +118,10 @@ pub mod tray {
         out
     }
 
-    /// Shows ``title`` and ``text`` from the tray icon whose window is ``hwnd``, with Juno's icon.
-    pub fn notify(hwnd: HWND, title: &str, text: &str) -> bool {
+    /// Shows ``title`` and ``text`` from the tray icon whose window is ``hwnd``, with Juno's icon; ``clicked`` runs (on
+    /// the UI thread) when it is clicked.
+    pub fn notify(hwnd: HWND, title: &str, text: &str, clicked: Clicked) -> bool {
+        *CLICKED.lock().unwrap() = Some(clicked);
         unsafe {
             let mut data: NOTIFYICONDATAW = std::mem::zeroed();
             data.cbSize = size_of::<NOTIFYICONDATAW>() as u32;

@@ -91,6 +91,9 @@ pub struct Summary {
     #[serde(skip_serializing_if = "is_zero")]
     pub demoted: usize,
     pub indexed: usize,
+    /// The first few files counted in ``indexed``, for the app's notification (not part of the logged summary).
+    #[serde(skip)]
+    pub indexed_paths: Vec<String>,
     pub errors: usize,
     pub embedded: usize,
     pub unsupported: usize,
@@ -109,6 +112,15 @@ pub struct Summary {
     pub ocr_read: usize,
     pub cache_hits: usize,
     pub pictures_embedded: usize,
+}
+
+impl Summary {
+    fn add_indexed(&mut self, path: &str) {
+        self.indexed += 1;
+        if self.indexed_paths.len() < 3 {
+            self.indexed_paths.push(path.to_string());
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -670,7 +682,7 @@ pub fn update_with(
             }
             files_row(&tx, path, key, st, if media { "ok" } else { "pending" }, "", 1)?;
             if media {
-                summary.indexed += 1;
+                summary.add_indexed(path);
             }
         }
         if !new.is_empty() {
@@ -721,6 +733,7 @@ pub fn update_with(
     };
     todo.sort_by_key(|(_, p, st)| (order(p), st.size));
     let total = todo.len();
+    progress(Progress { phase: "indexing", done: 0, total });
     let next = AtomicUsize::new(0);
     let (sender, inbox) = mpsc::sync_channel::<(usize, Read)>(summary.threads * 4);
     let written = std::thread::scope(|scope| -> Result<usize, String> {
@@ -751,7 +764,7 @@ pub fn update_with(
                     return Err(error);
                 }
                 match read.status {
-                    "ok" => summary.indexed += 1,
+                    "ok" => summary.add_indexed(path),
                     "error" => summary.errors += 1,
                     _ => summary.unsupported += 1,
                 }

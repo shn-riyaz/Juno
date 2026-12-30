@@ -29,6 +29,6 @@ pub mod updates;
 pub mod vision;
 pub mod watcher;
 
-pub use index::{Excerpt, Index, SearchOptions, SearchResult};
+pub use index::{Excerpt, Index, LiveIndex, SearchOptions, SearchResult};
 pub use indexer::{update, update_with, Progress, Summary};
 pub use settings::{data_home, Settings};

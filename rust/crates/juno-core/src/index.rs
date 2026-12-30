@@ -171,6 +171,29 @@ impl From<rusqlite::Error> for IndexError {
     }
 }
 
+/// The index for a thread that lives as long as the app: it is opened when first needed, and again whenever the tracked
+/// folders in settings.json changed. An ``Index`` shows only files under the folders it was opened with, so one kept
+/// open hides a folder added later (and still shows one that was removed).
+pub struct LiveIndex {
+    home: PathBuf,
+    opened: Option<(Index, Vec<PathBuf>)>,
+}
+
+impl LiveIndex {
+    pub fn new(home: &Path) -> LiveIndex {
+        LiveIndex { home: home.to_path_buf(), opened: None }
+    }
+
+    pub fn get(&mut self) -> Result<&Index, IndexError> {
+        let settings = Settings::load(&self.home);
+        if self.opened.as_ref().is_none_or(|(_, folders)| *folders != settings.tracked_folders) {
+            self.opened = None;
+            self.opened = Some((Index::open(&settings)?, settings.tracked_folders));
+        }
+        Ok(&self.opened.as_ref().expect("opened above").0)
+    }
+}
+
 /// Python's os.path.normcase: case and separators folded on Windows, unchanged elsewhere.
 fn normcase(path: &str) -> String {
     if cfg!(windows) { path.replace('/', "\\").to_lowercase() } else { path.to_string() }
@@ -783,4 +806,44 @@ fn modified(mtime_ns: i64) -> String {
     use chrono::{Local, TimeZone};
     let seconds = mtime_ns.div_euclid(1_000_000_000);
     Local.timestamp_opt(seconds, 0).single().map(|t| t.format("%Y-%m-%d %H:%M").to_string()).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    /// A folder added (or removed) while Juno runs counts at once, without a restart.
+    #[test]
+    fn live_index_follows_the_tracked_folders() {
+        let base = std::env::temp_dir().join(format!("juno-live-index-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (home, first, second) = (base.join("home"), base.join("first"), base.join("second"));
+        for (folder, text) in [(&first, "a note about pelicans"), (&second, "a note about herons")] {
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::write(folder.join("note.txt"), text).unwrap();
+        }
+        let track = |folders: &[&PathBuf]| {
+            let changes = serde_json::json!({"tracked_folders": folders, "embed_enabled": false, "code_search": false, "ocr_enabled": false});
+            crate::settings::save_changes(&home, changes.as_object().unwrap()).unwrap();
+            crate::update(&Settings::load(&home), None, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        };
+        let hits = |index: &Index, query: &str| index.search(query, &SearchOptions::default(), None).unwrap().len();
+
+        let mut live = LiveIndex::new(&home);
+        assert!(live.get().is_err(), "nothing is indexed yet");
+        track(&[&first]);
+        assert_eq!(hits(live.get().unwrap(), "pelicans"), 1);
+        let kept = Index::open(&Settings::load(&home)).unwrap();
+        track(&[&first, &second]);
+        assert_eq!(hits(&kept, "herons"), 0, "an index opened before the folder was added hides it");
+        assert_eq!(hits(live.get().unwrap(), "herons"), 1, "the new folder is found");
+        let path = live.get().unwrap().search("herons", &SearchOptions::default(), None).unwrap()[0].path.clone();
+        assert!(kept.excerpt(&path, None, 500).is_err());
+        assert!(live.get().unwrap().excerpt(&path, None, 500).unwrap().text.contains("herons"));
+        track(&[&second]);
+        assert_eq!(hits(live.get().unwrap(), "pelicans"), 0, "a removed folder is gone");
+        drop((live, kept));
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

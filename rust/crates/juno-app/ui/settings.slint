@@ -1,7 +1,7 @@
 // Settings (SettingsView in juno/ui.py): a list of pages on the left and one page of rows on the right. Every change
 // saves itself: the controls call Prefs' callbacks, and the app (settings_ui.rs) saves settings.json and fills Prefs.
 
-import { Theme, PillButton, Toggle, Choice, Stepper, LinkButton } from "kit.slint";
+import { Theme, PillButton, Toggle, Choice, Stepper, LinkButton, ProgressBar } from "kit.slint";
 
 // One model file in Advanced → Model files.
 export struct ModelRow {
@@ -64,6 +64,10 @@ export global Prefs {
     in property <[FolderRow]> folders;
     in property <bool> auto-index;
     in property <bool> index-on-battery;
+    in property <bool> indexing;          // an indexing run is on
+    in property <string> index-label: "Looking for changes soon"; // "Reading files", or how the last run ended
+    in property <string> index-count;     // "120 of 300"
+    in property <float> index-fraction: -1; // 0–1; below 0: not known yet
     // Search
     in property <bool> embed-enabled;
     in property <string> meaning-caption;
@@ -161,6 +165,45 @@ component Group inherits Rectangle {
     height: rows.preferred-height;
     rows := VerticalLayout {
         @children
+    }
+}
+
+// The indexing run: what it is doing and how far it is; between runs, how the last one ended (the bar is hidden).
+component IndexingRow inherits Rectangle {
+    height: 58px;
+    label := Text {
+        x: 16px;
+        y: Prefs.indexing ? 12px : (parent.height - self.height) / 2;
+        animate y { duration: Prefs.reduce-motion ? 0ms : 200ms; easing: ease-out; }
+        width: parent.width - 32px - count.preferred-width - 12px;
+        text: Prefs.index-label;
+        color: Prefs.indexing ? Theme.text : Theme.secondary;
+        font-size: Prefs.indexing ? 13px : 12px;
+        font-weight: Prefs.indexing ? 600 : 400;
+        overflow: elide;
+    }
+    count := Text {
+        x: parent.width - self.width - 16px;
+        y: 13px;
+        text: Prefs.index-count;
+        color: Theme.secondary;
+        font-size: 11.5px;
+    }
+    bar := ProgressBar {
+        x: 16px;
+        y: 38px;
+        width: parent.width - 32px;
+        value: Prefs.index-fraction;
+        still: Prefs.reduce-motion;
+        opacity: 0;
+        visible: self.opacity > 0; // hidden, its animation costs nothing
+        states [
+            working when Prefs.indexing: {
+                opacity: 1;
+                in { animate opacity { duration: 150ms; } }
+                out { animate opacity { delay: 350ms; duration: 300ms; } }
+            }
+        ]
     }
 }
 
@@ -482,6 +525,9 @@ export component SettingsView inherits Rectangle {
                 HorizontalLayout {
                     alignment: start;
                     LinkButton { text: "Add a folder…"; clicked => { Prefs.action("add-folder"); } }
+                }
+                if Prefs.folders.length > 0 || Prefs.indexing: Group {
+                    IndexingRow { }
                 }
                 Group {
                     SettingRow {

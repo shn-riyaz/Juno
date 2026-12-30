@@ -15,7 +15,7 @@ use juno_core::chats::{self, Chat, ChatStore};
 use juno_core::embed::{Embedder, QueryVectors};
 use juno_core::providers::{self, AskError, Message};
 use juno_core::runtime::Runtime;
-use juno_core::{Index, Settings};
+use juno_core::{LiveIndex, Settings};
 use serde_json::{json, Value};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
@@ -99,21 +99,19 @@ pub fn setup(ui: &Panel, settings: &Settings, runtime: Arc<Runtime>) {
 
 fn worker(settings: Settings, runtime: Arc<Runtime>, jobs: mpsc::Receiver<Job>, ui: slint::Weak<Panel>) {
     let embedder = Embedder::from_settings(&settings, runtime.clone()).filter(|e| e.available().is_none());
-    let mut index: Option<Index> = None;
+    let mut index = LiveIndex::new(&settings.home);
     while let Ok(job) = jobs.recv() {
         let (generation, turn) = (job.generation, job.turn);
         let post = |change: Change| {
             let _ = ui.upgrade_in_event_loop(move |ui| apply(&ui, generation, turn, change));
         };
-        if index.is_none() {
-            match Index::open(&settings) {
-                Ok(opened) => index = Some(opened),
-                Err(error) => {
-                    post(Change::Done(Err((error.to_string(), false))));
-                    continue;
-                }
+        let index = match index.get() {
+            Ok(index) => index,
+            Err(error) => {
+                post(Change::Done(Err((error.to_string(), false))));
+                continue;
             }
-        }
+        };
         let provider = providers::for_settings(&settings, runtime.clone(), None, None);
         let question = Question { question: &job.question, history: &job.history, only_path: job.scope.as_deref(), beyond: settings.answer_beyond_files };
         let mut on_event = |event: Event| match event {
@@ -124,7 +122,7 @@ fn worker(settings: Settings, runtime: Arc<Runtime>, jobs: mpsc::Receiver<Job>, 
         };
         let cancel = job.cancel.clone();
         let meaning = embedder.as_ref().map(|e| e as &dyn QueryVectors);
-        let result = ask::ask(index.as_ref().unwrap(), provider.as_ref(), meaning, &question, &mut on_event, &|| cancel.load(Ordering::Relaxed));
+        let result = ask::ask(index, provider.as_ref(), meaning, &question, &mut on_event, &|| cancel.load(Ordering::Relaxed));
         post(Change::Done(result.map_err(|e| (e.to_string(), matches!(e, AskError::NotConfigured(_))))));
     }
 }
