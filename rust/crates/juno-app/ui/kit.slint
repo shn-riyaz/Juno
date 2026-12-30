@@ -77,6 +77,17 @@ export component Toggle inherits Rectangle {
     }
 }
 
+// A shield with a cross: Windows blocked something.
+export component BlockedShield inherits Path {
+    width: 14px;
+    height: 15px;
+    viewbox-width: 24;
+    viewbox-height: 26;
+    commands: "M12 2 L21 5.5 V12 C21 18 17 22 12 24 C7 22 3 18 3 12 V5.5 Z M9 10 L15 16 M15 10 L9 16";
+    stroke: #ffc466;
+    stroke-width: 1.6px;
+}
+
 // How far something is: the bar grows smoothly to each new value while a light runs along it, so a slow step still
 // looks alive. Below 0 (not known yet) a short piece slides across instead. ``still`` (Reduce motion): no movement.
 export component ProgressBar inherits Rectangle {

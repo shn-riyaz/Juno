@@ -17,6 +17,7 @@ slint::include_modules!();
 
 mod ask;
 mod dialogs;
+mod engine;
 mod indexing;
 mod settings_ui;
 mod setup_ui;
@@ -680,19 +681,24 @@ fn show_panel(ui: &Panel) {
     offer_star(ui);
 }
 
+/// An update's window or the blocked engine's is under the panel, where the star line would go.
+fn place_taken(ui: &Panel) -> bool {
+    let prefs = ui.global::<Prefs>();
+    !prefs.get_update().is_empty() || (!prefs.get_engine_title().is_empty() && !prefs.get_engine_closed())
+}
+
 /// The line that asks for a star, when it is due (juno-core::star): a moment after the panel opens, and only while
 /// nothing has been typed or opened since. It goes with the first key, a click, or the panel.
 fn offer_star(ui: &Panel) {
     let Some(home) = STATE.with_borrow(|s| s.star_home.clone()) else { return };
-    // an update's window has that place (show_update)
-    if !juno_core::star::due(&home) || !ui.global::<Prefs>().get_update().is_empty() {
+    if !juno_core::star::due(&home) || place_taken(ui) {
         return;
     }
     let (weak, before) = (ui.as_weak(), ui.get_query());
     Timer::single_shot(Duration::from_millis(900), move || {
         let Some(ui) = weak.upgrade() else { return };
         let quiet = STATE.with_borrow(|s| s.open) && ui.get_query() == before && !ui.get_asking() && !ui.get_in_settings() && !ui.get_in_setup();
-        if quiet && !ui.get_star() && ui.global::<Prefs>().get_update().is_empty() && juno_core::star::due(&home) && juno_core::star::shown(&home) {
+        if quiet && !ui.get_star() && !place_taken(&ui) && juno_core::star::due(&home) && juno_core::star::shown(&home) {
             ui.set_star(true);
         }
     });
@@ -947,6 +953,27 @@ thread_local! {
     static UPDATE_MENU: RefCell<Option<tray_icon::menu::Menu>> = const { RefCell::new(None) };
 }
 const GET_UPDATE: &str = "get-update";
+
+/// How long a notification has the screen before Juno gives the next one.
+#[cfg(windows)]
+const NOTICE_TURN: Duration = Duration::from_secs(7);
+
+/// Shows a notification from the tray icon whose window is ``window`` (UI thread). A second one right after the first
+/// would take its place on the screen, so each waits its turn.
+#[cfg(windows)]
+fn give_notice(window: isize, title: String, text: String, clicked: updates::tray::Clicked) {
+    thread_local! {
+        static FREE: Cell<Option<Instant>> = const { Cell::new(None) };
+    }
+    let now = Instant::now();
+    let at = FREE.get().map_or(now, |free| free.max(now));
+    FREE.set(Some(at + NOTICE_TURN));
+    Timer::single_shot(at - now, move || {
+        if !updates::tray::notify(window as _, &title, &text, clicked) {
+            eprintln!("Windows did not show the notice: {title}");
+        }
+    });
+}
 
 /// Shows the newer Juno there is to download, or that there is none: in the panel, in Settings and at the top of the tray
 /// menu ("Get Juno X…").
@@ -1305,9 +1332,7 @@ fn main() {
                 let (title, text) = updates::words(&release);
                 #[cfg(windows)]
                 if let Some(window) = tray_window {
-                    if !updates::tray::notify(window as _, &title, &text, std::sync::Arc::new(updates::open_page)) {
-                        eprintln!("Windows did not show the notice: {title}");
-                    }
+                    give_notice(window, title, text, std::sync::Arc::new(updates::open_page));
                 }
                 show_update(&ui);
             });
@@ -1362,14 +1387,35 @@ fn main() {
                             let open = move || {
                                 let _ = weak.upgrade_in_event_loop(|ui| show_panel(&ui));
                             };
-                            if !updates::tray::notify(window as _, &title, &text, std::sync::Arc::new(open)) {
-                                eprintln!("Windows did not show the notice: {title}");
-                            }
+                            give_notice(window, title, text, std::sync::Arc::new(open));
                         }
                     }
                 }
             });
         })
+    });
+    // Windows blocks the engine, or lets it run again: then meaning catches up
+    runtime.set_block_hook({
+        let (weak, indexing) = (ui.as_weak(), indexing.clone());
+        move |block| {
+            if block.is_none() {
+                indexing.start();
+            }
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                let notice = engine::show(&ui, block);
+                #[cfg(windows)]
+                if let (Some(window), Some((title, text))) = (tray_window, notice) {
+                    let weak = ui.as_weak();
+                    let open = move || {
+                        let _ = weak.upgrade_in_event_loop(|ui| {
+                            show_panel(&ui);
+                            engine::explain(&ui);
+                        });
+                    };
+                    give_notice(window, title, text, std::sync::Arc::new(open));
+                }
+            });
+        }
     });
     // The folder watcher: while auto_index is on, over the tracked folders (again whenever Settings changes them).
     let watcher: Rc<RefCell<Option<juno_core::watcher::FolderWatcher>>> = Rc::default();

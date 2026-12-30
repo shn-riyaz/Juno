@@ -1,7 +1,7 @@
 // Juno's search panel: the quiet, opaque look of the Python app (juno/ui.py, juno/ui_kit.py), drawn by Slint.
 // Sizes follow ui.py: W, BAR, MAXH, M, R, FOOT = 780, 62, 600, 46, 26, 34.
 
-import { Theme, PillButton } from "kit.slint";
+import { Theme, PillButton, BlockedShield } from "kit.slint";
 import { Prefs, SettingsView, ModelRow, FolderRow, ToolRow, ClientRow, AccountRow } from "settings.slint";
 import { Setup, SetupView, SetupFolder } from "setup.slint";
 export { Theme, Prefs, ModelRow, FolderRow, ToolRow, ClientRow, AccountRow, Setup, SetupFolder }
@@ -367,7 +367,10 @@ export component Panel inherits Window {
     animate shown { duration: appear ? 170ms : 120ms; easing: ease-out; }
 
     // a newer Juno is out (Settings → General says so in a row of its own)
-    property <float> update-shown: Prefs.update != "" && !in-settings && !in-setup ? 1 : 0;
+    property <bool> blocked: Prefs.engine-title != "" && !Prefs.engine-closed;
+    property <float> blocked-shown: blocked && !in-settings && !in-setup ? 1 : 0;
+    animate blocked-shown { duration: 240ms; easing: ease-out; }
+    property <float> update-shown: Prefs.update != "" && !blocked && !in-settings && !in-setup ? 1 : 0;
     animate update-shown { duration: 240ms; easing: ease-out; }
     property <float> star-shown: star ? 1 : 0;
     animate star-shown { duration: 320ms; easing: ease-out; }
@@ -959,6 +962,62 @@ export component Panel inherits Window {
                         font-size: 11.5px;
                         vertical-alignment: center;
                     }
+                }
+            }
+        }
+    }
+
+    if blocked-shown > 0: Rectangle {
+        // in the update window's place, and before it: Windows blocks the search engine
+        x: (parent.width - self.width) / 2;
+        y: margin + panel-height + 3px + blocked-shown * 4px;
+        width: blocked-row.preferred-width;
+        height: 34px;
+        opacity: blocked-shown * shown;
+        border-radius: 17px;
+        background: #422850;
+        border-width: 1px;
+        border-color: #ffffff24;
+        blocked-row := HorizontalLayout {
+            padding-left: 13px;
+            padding-right: 6px;
+            spacing: 10px;
+            VerticalLayout { alignment: center; BlockedShield { } }
+            Text {
+                text: "Windows blocked search by meaning";
+                color: #fff4ee;
+                font-size: 12.5px;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: why-label.preferred-width + 22px;
+                    height: 24px;
+                    border-radius: 12px;
+                    background: why-touch.has-hover ? #ff8f73 : #ff7a59;
+                    why-label := Text { text: "See why"; color: #2b1638; font-size: 12px; font-weight: 700; }
+                    why-touch := TouchArea { mouse-cursor: pointer; clicked => { Prefs.action("engine:why"); } }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 23px;
+                    height: 23px;
+                    border-radius: 11.5px;
+                    background: close-touch.has-hover ? #ffffff1c : transparent;
+                    Path {
+                        width: 8px;
+                        height: 8px;
+                        viewbox-width: 12;
+                        viewbox-height: 12;
+                        commands: "M 1 1 L 11 11 M 11 1 L 1 11";
+                        stroke: #ffffffb0;
+                        stroke-width: 1.3px;
+                    }
+                    close-touch := TouchArea { clicked => { Prefs.action("engine:close"); } }
                 }
             }
         }

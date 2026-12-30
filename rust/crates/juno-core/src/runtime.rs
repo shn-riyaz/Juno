@@ -25,6 +25,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
+use crate::blocked::{self, Block};
 use crate::settings::Settings;
 
 pub const EMBED_DIM: usize = 768;
@@ -55,12 +56,17 @@ pub const ANSWER_CONTEXT: i64 = 10240;
 /// The reference vectors the graphics check compares with (shipped with the Python app; moves at switch-over).
 const REFERENCE: &str = include_str!("../../../../juno/data/gpu_reference.json");
 
+/// How long a blocked engine is left alone before it is tried again.
+const BLOCKED_PAUSE: Duration = Duration::from_secs(30);
+
 #[derive(Debug, Clone)]
 pub enum ServerError {
     /// The server answered with an error status.
     Http { status: u16, detail: String },
     /// The server is not reachable (it stopped, or crashed).
     Gone(String),
+    /// Windows does not let it run.
+    Blocked(Block),
     Other(String),
 }
 
@@ -68,6 +74,7 @@ impl std::fmt::Display for ServerError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ServerError::Http { status, detail } => write!(f, "HTTP {status}: {}", detail.chars().take(300).collect::<String>()),
+            ServerError::Blocked(block) => write!(f, "{block}"),
             ServerError::Gone(m) | ServerError::Other(m) => f.write_str(m),
         }
     }
@@ -504,7 +511,10 @@ impl Server {
                 .stdin(Stdio::null())
                 .stdout(log.try_clone().map_err(|e| other(e.to_string()))?)
                 .stderr(log);
-            let mut child = hidden(&mut command).spawn().map_err(|e| other(format!("Could not start the search engine: {e}")))?;
+            let mut child = hidden(&mut command).spawn().map_err(|e| match blocked::from_error(&e) {
+                Some(block) => ServerError::Blocked(block),
+                None => other(format!("Could not start the search engine: {e}")),
+            })?;
             #[cfg(windows)]
             {
                 use std::os::windows::io::AsRawHandle;
@@ -513,9 +523,10 @@ impl Server {
                     return Err(other(error));
                 }
             }
-            let mut alive = true;
+            let (mut alive, mut ended) = (true, None);
             while started.elapsed() < START_WAIT {
-                if child.try_wait().ok().flatten().is_some() {
+                ended = child.try_wait().ok().flatten();
+                if ended.is_some() {
                     alive = false;
                     break;
                 }
@@ -540,6 +551,9 @@ impl Server {
             last = last.chars().rev().take(2000).collect::<Vec<_>>().into_iter().rev().collect();
             if alive {
                 return Err(other(format!("The {role} server did not start within {} s", START_WAIT.as_secs())));
+            }
+            if let Some(block) = blocked::from_exit(ended, &last) {
+                return Err(ServerError::Blocked(block));
             }
             let lowered = last.to_lowercase();
             if !lowered.contains("bind") && !lowered.contains("address") {
@@ -695,6 +709,9 @@ pub struct Runtime {
     linger: Mutex<HashMap<String, u64>>, // role → generation of the pending linger (a newer use cancels it)
     role_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     status: Mutex<Option<Box<dyn Fn(Option<&str>) + Send + Sync>>>,
+    /// Windows blocked the engine, and when it was last tried.
+    blocked: Mutex<Option<(Block, Instant)>>,
+    block_hook: Mutex<Option<Box<dyn Fn(Option<Block>) + Send + Sync>>>,
 }
 
 impl Runtime {
@@ -714,6 +731,8 @@ impl Runtime {
             linger: Default::default(),
             role_locks: Default::default(),
             status: Mutex::new(None),
+            blocked: Mutex::new(None),
+            block_hook: Mutex::new(None),
         })
     }
 
@@ -724,6 +743,37 @@ impl Runtime {
     /// The app's status line: called with a short text while something slow runs, then with None.
     pub fn set_status_hook(&self, hook: impl Fn(Option<&str>) + Send + Sync + 'static) {
         *self.status.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    /// Called when Windows is found to block the engine (at once, if it was already), and with None when it runs again.
+    pub fn set_block_hook(&self, hook: impl Fn(Option<Block>) + Send + Sync + 'static) {
+        let mut held = self.block_hook.lock().unwrap(); // a block found meanwhile waits, and is told through the new hook
+        if let Some(block) = self.blocked() {
+            hook(Some(block));
+        }
+        *held = Some(Box::new(hook));
+    }
+
+    /// Why Windows does not let the engine run, as far as this process knows.
+    pub fn blocked(&self) -> Option<Block> {
+        self.blocked.lock().unwrap().map(|(block, _)| block)
+    }
+
+    fn set_blocked(&self, block: Option<Block>) {
+        let before = std::mem::replace(&mut *self.blocked.lock().unwrap(), block.map(|b| (b, Instant::now()))).map(|(b, _)| b);
+        if before != block {
+            if let Some(hook) = self.block_hook.lock().unwrap().as_ref() {
+                hook(block);
+            }
+        }
+    }
+
+    /// Tries a blocked engine again now (``wake``), without waiting for BLOCKED_PAUSE.
+    pub fn try_again(&self) -> Result<(), ServerError> {
+        if let Some((_, tried)) = self.blocked.lock().unwrap().as_mut() {
+            *tried = Instant::now().checked_sub(BLOCKED_PAUSE).unwrap_or(*tried);
+        }
+        self.wake()
     }
 
     fn report(&self, text: Option<&str>) {
@@ -986,7 +1036,19 @@ impl Runtime {
                     Client::from_record(role, &record, None)
                 }
                 _ => {
-                    let server = self.start(role, pictures)?;
+                    // Windows may show a message of its own for every try: not one for each letter typed
+                    if let Some((block, tried)) = *self.blocked.lock().unwrap() {
+                        if tried.elapsed() < BLOCKED_PAUSE {
+                            return Err(ServerError::Blocked(block));
+                        }
+                    }
+                    let server = self.start(role, pictures);
+                    match &server {
+                        Ok(_) => self.set_blocked(None),
+                        Err(ServerError::Blocked(block)) => self.set_blocked(Some(*block)),
+                        Err(_) => {}
+                    }
+                    let server = server?;
                     let record = server.record.clone();
                     Client::from_record(role, &record, Some(server))
                 }

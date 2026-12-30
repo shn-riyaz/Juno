@@ -2,6 +2,7 @@
 //! See docs/RUST_REWRITE.md for the plan; each module names the Python code it ports.
 
 pub mod ask;
+pub mod blocked;
 pub mod chats;
 pub mod connect;
 pub mod code_index;

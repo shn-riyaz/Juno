@@ -87,7 +87,7 @@ fn mb(bytes: u64) -> String {
     models::mb(bytes)
 }
 
-fn notice(ui: &Panel, text: &str, bad: bool) {
+pub fn notice(ui: &Panel, text: &str, bad: bool) {
     let prefs = ui.global::<Prefs>();
     prefs.set_notice(text.into());
     prefs.set_notice_bad(bad);
@@ -302,7 +302,8 @@ fn show_meaning(ui: &Panel, states: &HashMap<&str, Option<State>>) {
     }
     let missing: Vec<State> = MEANING_FILES.iter().filter_map(|k| states.get(k).cloned().flatten()).filter(|s| s.r#where == "missing").collect();
     if missing.is_empty() {
-        prefs.set_meaning_caption("Finds files by what they are about · ready on this PC".into());
+        let blocked = runtime().is_some_and(|r| r.blocked().is_some());
+        prefs.set_meaning_caption(if blocked { "Finds files by what they are about · blocked by Windows" } else { "Finds files by what they are about · ready on this PC" }.into());
         prefs.set_meaning_button("".into());
         return;
     }
@@ -560,6 +561,7 @@ fn action(ui: &Panel, what: &str) {
     match verb {
         "reset-hotkey" => change_hotkey(ui, DEFAULT_HOTKEY),
         "get-update" => crate::updates::open_page(),
+        "engine" => crate::engine::action(ui, key),
         "run-setup" => HOOKS.with_borrow(|h| h.as_ref().map(|h| (h.run_setup)())).unwrap_or(()),
         "add-folder" => {
             crate::dialogs::pick_folder(ui, "Add a folder to Juno", move |ui, folder| {

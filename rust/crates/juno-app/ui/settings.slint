@@ -1,7 +1,7 @@
 // Settings (SettingsView in juno/ui.py): a list of pages on the left and one page of rows on the right. Every change
 // saves itself: the controls call Prefs' callbacks, and the app (settings_ui.rs) saves settings.json and fills Prefs.
 
-import { Theme, PillButton, Toggle, Choice, Stepper, LinkButton, ProgressBar } from "kit.slint";
+import { Theme, PillButton, Toggle, Choice, Stepper, LinkButton, ProgressBar, BlockedShield } from "kit.slint";
 
 // One model file in Advanced → Model files.
 export struct ModelRow {
@@ -71,6 +71,11 @@ export global Prefs {
     in property <string> index-count;     // "120 of 300"
     in property <float> index-fraction: -1; // 0–1; below 0: not known yet
     // Search
+    in property <string> engine-title;    // Windows blocks the search engine; empty: it does not
+    in property <string> engine-text;
+    in property <bool> engine-smart;      // by Smart App Control
+    in property <bool> engine-closed;     // the window under the search bar was closed
+    in property <bool> engine-busy;       // it is being tried again
     in property <bool> embed-enabled;
     in property <string> meaning-caption;
     in property <string> meaning-button;
@@ -206,6 +211,52 @@ component IndexingRow inherits Rectangle {
                 out { animate opacity { delay: 350ms; duration: 300ms; } }
             }
         ]
+    }
+}
+
+// Windows blocks the search engine: why, what still works, and what can be done.
+component EngineBlocked inherits Rectangle {
+    // placed by hand: in a layout, wrapped text is measured at another width than it gets
+    height: words.y + words.height + 12px + 30px + 14px;
+    BlockedShield { x: 16px; y: 13px; stroke: Theme.dark ? #ffc466 : #a86400; }
+    Text {
+        x: 38px;
+        y: 12px;
+        width: parent.width - 54px;
+        text: Prefs.engine-title;
+        color: Theme.text;
+        font-size: 13px;
+        font-weight: 600;
+        overflow: elide;
+    }
+    words := Text {
+        x: 38px;
+        y: 34px;
+        width: parent.width - 54px;
+        height: self.preferred-height;
+        text: Prefs.engine-text;
+        color: Theme.secondary;
+        font-size: 11.5px;
+        wrap: word-wrap;
+    }
+    HorizontalLayout {
+        x: 38px;
+        y: words.y + words.height + 12px;
+        width: self.preferred-width;
+        height: 30px;
+        spacing: 8px;
+        if Prefs.engine-smart: PillButton { label: "Open Smart App Control…"; primary: true; clicked => { Prefs.action("engine:windows"); } }
+        PillButton { label: Prefs.engine-busy ? "Trying…" : "Try again"; clicked => { Prefs.action("engine:retry"); } }
+        VerticalLayout {
+            alignment: center;
+            padding-left: 6px;
+            LinkButton { text: "VirusTotal results"; clicked => { Prefs.action("engine:scan"); } }
+        }
+        VerticalLayout {
+            alignment: center;
+            padding-left: 6px;
+            LinkButton { text: "Learn more"; clicked => { Prefs.action("engine:help"); } }
+        }
     }
 }
 
@@ -566,6 +617,9 @@ export component SettingsView inherits Rectangle {
             }
 
             // ----------------------------------------------------------- Search
+            if Prefs.page == 2 && Prefs.engine-title != "": Group {
+                EngineBlocked { }
+            }
             if Prefs.page == 2: Group {
                 SettingRow {
                     title: "Search by meaning";
