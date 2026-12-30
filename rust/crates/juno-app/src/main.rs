@@ -684,14 +684,15 @@ fn show_panel(ui: &Panel) {
 /// nothing has been typed or opened since. It goes with the first key, a click, or the panel.
 fn offer_star(ui: &Panel) {
     let Some(home) = STATE.with_borrow(|s| s.star_home.clone()) else { return };
-    if !juno_core::star::due(&home) {
+    // an update's window has that place (show_update)
+    if !juno_core::star::due(&home) || !ui.global::<Prefs>().get_update().is_empty() {
         return;
     }
     let (weak, before) = (ui.as_weak(), ui.get_query());
     Timer::single_shot(Duration::from_millis(900), move || {
         let Some(ui) = weak.upgrade() else { return };
         let quiet = STATE.with_borrow(|s| s.open) && ui.get_query() == before && !ui.get_asking() && !ui.get_in_settings() && !ui.get_in_setup();
-        if quiet && !ui.get_star() && juno_core::star::due(&home) && juno_core::star::shown(&home) {
+        if quiet && !ui.get_star() && ui.global::<Prefs>().get_update().is_empty() && juno_core::star::due(&home) && juno_core::star::shown(&home) {
             ui.set_star(true);
         }
     });
@@ -946,6 +947,25 @@ thread_local! {
     static UPDATE_MENU: RefCell<Option<tray_icon::menu::Menu>> = const { RefCell::new(None) };
 }
 const GET_UPDATE: &str = "get-update";
+
+/// Shows the newer Juno there is to download, or that there is none: in the panel, in Settings and at the top of the tray
+/// menu ("Get Juno X…").
+fn show_update(ui: &Panel) {
+    let release = updates::offered(&settings_ui::home());
+    let version = release.map(|r| r.version).unwrap_or_default();
+    ui.global::<Prefs>().set_update(version.as_str().into());
+    UPDATE_MENU.with_borrow(|menu| {
+        let Some(menu) = menu else { return };
+        let id = tray_icon::menu::MenuId::new(GET_UPDATE);
+        if let Some(old) = menu.items().iter().find(|i| i.id() == &id).and_then(|i| i.as_menuitem()) {
+            let _ = menu.remove(old);
+        }
+        if !version.is_empty() {
+            let item = tray_icon::menu::MenuItem::with_id(GET_UPDATE, format!("Get Juno {version}…"), true, None);
+            let _ = menu.insert(&item, 0);
+        }
+    });
+}
 
 fn main() {
     let started = Instant::now();
@@ -1274,11 +1294,13 @@ fn main() {
     if let Some(window) = tray_window {
         updates::tray::listen(window as _);
     }
-    // A newer Juno: a notification from the tray icon, once per version, and "Get Juno X…" at the top of its menu.
+    UPDATE_MENU.with_borrow_mut(|m| *m = Some(menu));
+    show_update(&ui); // one found on an earlier day
+    // A newer Juno: a notification from the tray icon, once per version, and what show_update shows until it is installed.
     if snapshot.is_none() && measure.is_none() {
         let weak = ui.as_weak();
         updates::watch(home.clone(), move |release| {
-            let _ = weak.upgrade_in_event_loop(move |_| {
+            let _ = weak.upgrade_in_event_loop(move |ui| {
                 #[cfg_attr(not(windows), allow(unused_variables))]
                 let (title, text) = updates::words(&release);
                 #[cfg(windows)]
@@ -1287,21 +1309,10 @@ fn main() {
                         eprintln!("Windows did not show the notice: {title}");
                     }
                 }
-                UPDATE_MENU.with_borrow(|menu| {
-                    if let Some(menu) = menu {
-                        if let Some(old) = menu.items().into_iter().find(|i| i.id() == &tray_icon::menu::MenuId::new(GET_UPDATE)) {
-                            if let Some(old) = old.as_menuitem() {
-                                let _ = menu.remove(old);
-                            }
-                        }
-                        let item = tray_icon::menu::MenuItem::with_id(GET_UPDATE, format!("Get Juno {}…", release.version), true, None);
-                        let _ = menu.insert(&item, 0);
-                    }
-                });
+                show_update(&ui);
             });
         });
     }
-    UPDATE_MENU.with_borrow_mut(|m| *m = Some(menu));
     tray_icon::menu::MenuEvent::set_event_handler(Some(std::sync::Arc::new({
         let weak = ui.as_weak();
         move |event: tray_icon::menu::MenuEvent| {

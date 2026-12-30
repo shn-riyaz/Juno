@@ -127,16 +127,27 @@ pub fn check(home: &Path, url: &str, force: bool) -> Result<Option<Release>, Str
         write_state(home, &known);
         found
     } else {
-        let latest = &known["latest"];
-        latest["version"].as_str().map(|version| Release {
-            version: version.into(),
-            tag: latest["tag"].as_str().unwrap_or(version).into(),
-            name: latest["name"].as_str().unwrap_or(version).into(),
-            url: latest["url"].as_str().unwrap_or_default().into(),
-        })
+        latest(&known)
     };
     let notified: Vec<&str> = known["notified"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
     Ok(release.filter(|r| compare(&r.version, current()) == Some(Ordering::Greater) && !notified.contains(&r.version.as_str())))
+}
+
+/// The newest release of the last answer kept in updates.json.
+fn latest(known: &Value) -> Option<Release> {
+    let latest = &known["latest"];
+    latest["version"].as_str().map(|version| Release {
+        version: version.into(),
+        tag: latest["tag"].as_str().unwrap_or(version).into(),
+        name: latest["name"].as_str().unwrap_or(version).into(),
+        url: latest["url"].as_str().unwrap_or_default().into(),
+    })
+}
+
+/// The newer release Juno knows of, announced or not, from the last answer (GitHub is not asked): what the app shows
+/// until this copy is updated.
+pub fn available(home: &Path) -> Option<Release> {
+    latest(&state(home)).filter(|r| compare(&r.version, current()) == Some(Ordering::Greater))
 }
 
 /// Remembers that ``version`` was announced (it is not announced again).
@@ -207,6 +218,7 @@ mod tests {
         let home = std::env::temp_dir().join(format!("juno-updates-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         let (url, hits) = serve(json!([release("v99.0.0", false, false), release("v0.0.1", false, false)]).to_string());
+        assert_eq!(available(&home), None); // nothing is known before the first check
         let found = check(&home, &url, false).unwrap().unwrap();
         assert_eq!(found.version, "99.0.0");
         assert_eq!(check(&home, &url, false).unwrap().unwrap().version, "99.0.0"); // from the day's answer
@@ -216,7 +228,9 @@ mod tests {
         assert_eq!(check(&home, &url, true).unwrap(), None); // asked again, still announced already
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
         let (older, _) = serve(json!([release("v0.0.1", false, false)]).to_string());
+        assert_eq!(available(&home).unwrap().version, "99.0.0"); // still to download, though announced
         assert_eq!(check(&home, &older, true).unwrap(), None);
+        assert_eq!(available(&home), None); // up to date
         assert!(fetch("http://example.com/releases").is_err());
         let _ = std::fs::remove_dir_all(&home);
     }

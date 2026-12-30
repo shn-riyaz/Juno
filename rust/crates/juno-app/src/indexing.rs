@@ -39,7 +39,7 @@ pub struct Working {
 pub struct Outcome {
     /// Settings' line while nothing runs: "Up to date · checked at 14:05"
     pub state: String,
-    /// The notification's title and text, when files were indexed.
+    /// The notification's title and text, when files were indexed and Settings allows it.
     pub notice: Option<(String, String)>,
 }
 
@@ -117,7 +117,9 @@ fn notice(summary: &Summary) -> Option<(String, String)> {
     Some((format!("Indexed {count} file{}", if count == 1 { "" } else { "s" }), text))
 }
 
-fn outcome(result: &Result<Summary, String>) -> Outcome {
+/// ``notify``: settings' index_notifications.
+fn outcome(result: &Result<Summary, String>, notify: bool) -> Outcome {
+    let notice = |summary| if notify { notice(summary) } else { None };
     match result {
         Ok(summary) if summary.paused.is_some() => {
             Outcome { state: "On battery: names and text are searchable, the rest waits for mains power".into(), notice: notice(summary) }
@@ -198,7 +200,8 @@ impl Indexing {
             Ok(summary) => format!("Indexed: {}", serde_json::to_string(summary).unwrap_or_default()),
             Err(error) => format!("Indexing failed: {error}"),
         });
-        (self.report)(Report::Done(outcome(&result)));
+        // read now, not when the run started: the switch counts from the moment it is flipped
+        (self.report)(Report::Done(outcome(&result, Settings::load(&self.home).index_notifications)));
         if result.is_ok_and(|summary| summary.paused.as_deref() == Some("battery")) {
             self.retry_on_mains();
         }
@@ -252,6 +255,22 @@ mod tests {
         // Windows takes at most 255 characters of text
         let long = format!("/{}.txt", "x".repeat(250));
         assert!(text(&Summary { paused: Some("battery".into()), ..summary(9, &[&long, &long, &long]) }).1.encode_utf16().count() < 256);
+    }
+
+    #[test]
+    fn the_switch_silences_the_notice_only() {
+        let run = Ok(summary(1, &["/docs/report.docx"]));
+        assert!(outcome(&run, true).notice.is_some());
+        let quiet = outcome(&run, false);
+        assert_eq!(quiet.notice, None);
+        assert!(quiet.state.starts_with("Up to date"));
+        // on unless settings.json says otherwise (a file from before the switch has no such key)
+        let home = std::env::temp_dir().join(format!("juno-notify-{}", std::process::id()));
+        assert!(Settings::load(&home).index_notifications);
+        let off = serde_json::json!({"index_notifications": false});
+        juno_core::settings::save_changes(&home, off.as_object().unwrap()).unwrap();
+        assert!(!Settings::load(&home).index_notifications);
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

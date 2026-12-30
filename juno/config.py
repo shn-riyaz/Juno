@@ -59,6 +59,7 @@ DEFAULTS = {
     # Indexing
     'index_threads': 0,          # CPU threads indexing may use; 0 = all but two (a quarter in the background)
     'index_on_battery': False,   # background indexing past the text layer also runs on battery
+    'index_notifications': True,  # the Rust app: a notification names the files a run indexed
     # UI
     'reduce_motion': False,
     'theme': 'system',           # 'system' (Automatic) | 'dark' | 'light'

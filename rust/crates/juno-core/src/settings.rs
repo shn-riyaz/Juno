@@ -78,6 +78,8 @@ pub struct Settings {
     pub auto_index: bool,
     /// Automatic indexing past the text layer also runs on battery.
     pub index_on_battery: bool,
+    /// A notification names the files an indexing run indexed.
+    pub index_notifications: bool,
 }
 
 impl Settings {
@@ -140,6 +142,7 @@ impl Settings {
             code_search: flag("code_search", true),
             auto_index: flag("auto_index", true),
             index_on_battery: flag("index_on_battery", false),
+            index_notifications: flag("index_notifications", true),
         }
     }
 
@@ -200,6 +203,7 @@ pub fn defaults() -> Map<String, Value> {
         "code_search": true,
         "index_threads": 0,
         "index_on_battery": false,
+        "index_notifications": true,
         "reduce_motion": false,
         "theme": "system",
         "hotkey": hotkey,

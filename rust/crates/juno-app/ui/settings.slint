@@ -60,10 +60,12 @@ export global Prefs {
     in property <string> hotkey-note;
     in property <bool> check-updates;
     in property <string> version;
+    in property <string> update;          // the newer Juno there is to download ("0.2.5"); empty: none
     // Folders
     in property <[FolderRow]> folders;
     in property <bool> auto-index;
     in property <bool> index-on-battery;
+    in property <bool> index-notifications;
     in property <bool> indexing;          // an indexing run is on
     in property <string> index-label: "Looking for changes soon"; // "Reading files", or how the last run ended
     in property <string> index-count;     // "120 of 300"
@@ -465,6 +467,14 @@ export component SettingsView inherits Rectangle {
             // ---------------------------------------------------------- General
             if Prefs.page == 0: VerticalLayout {
                 spacing: 10px;
+                if Prefs.update != "": Group {
+                    SettingRow {
+                        title: "Juno " + Prefs.update + " is available";
+                        caption: "You have " + Prefs.version + ". Your settings, index and chats stay when you update.";
+                        line: false;
+                        PillButton { label: "Download…"; primary: true; clicked => { Prefs.action("get-update"); } }
+                    }
+                }
                 Group {
                     SettingRow {
                         title: "Theme";
@@ -538,8 +548,13 @@ export component SettingsView inherits Rectangle {
                     SettingRow {
                         title: "Index on battery too";
                         caption: "Off: on battery, only names and text are kept up to date";
-                        line: false;
                         Toggle { checked: Prefs.index-on-battery; toggled(on) => { Prefs.set-bool("index_on_battery", on); } }
+                    }
+                    SettingRow {
+                        title: "Notify when files are indexed";
+                        caption: "A notification names the files that are ready to search";
+                        line: false;
+                        Toggle { checked: Prefs.index-notifications; toggled(on) => { Prefs.set-bool("index_notifications", on); } }
                     }
                 }
                 Text {

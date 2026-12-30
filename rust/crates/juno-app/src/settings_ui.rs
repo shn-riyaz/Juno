@@ -196,6 +196,7 @@ pub fn fill(ui: &Panel) {
     let problem = PAGE.with_borrow(|p| p.hotkey_problem.clone());
     prefs.set_hotkey_note(problem.unwrap_or_else(|| "Shows and hides Juno from anywhere. Click the box and press a combination".into()).into());
     prefs.set_check_updates(flag("check_updates"));
+    crate::show_update(ui);
     prefs.set_version(format!("Juno {}", juno_core::updates::current()).into());
 
     let folders: Vec<FolderRow> = s
@@ -219,6 +220,7 @@ pub fn fill(ui: &Panel) {
     prefs.set_folders(ModelRc::new(VecModel::from(folders)));
     prefs.set_auto_index(flag("auto_index"));
     prefs.set_index_on_battery(flag("index_on_battery"));
+    prefs.set_index_notifications(flag("index_notifications"));
 
     let states: HashMap<&str, Option<State>> = FILES.iter().map(|(key, ..)| (*key, models::state(&home, key))).collect();
     prefs.set_embed_enabled(flag("embed_enabled"));
@@ -557,6 +559,7 @@ fn action(ui: &Panel, what: &str) {
     let (verb, key) = what.split_once(':').unwrap_or((what, ""));
     match verb {
         "reset-hotkey" => change_hotkey(ui, DEFAULT_HOTKEY),
+        "get-update" => crate::updates::open_page(),
         "run-setup" => HOOKS.with_borrow(|h| h.as_ref().map(|h| (h.run_setup)())).unwrap_or(()),
         "add-folder" => {
             crate::dialogs::pick_folder(ui, "Add a folder to Juno", move |ui, folder| {

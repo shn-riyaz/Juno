@@ -2,7 +2,8 @@
 //!
 //! A thread asks juno-core every hour whether there is a release to announce; juno-core goes to GitHub at most once a
 //! day and announces each version once. When there is one, the tray icon shows a Windows notification ("Juno 0.2.0 is
-//! available") and the tray menu gets "Get Juno 0.2.0…": both open the release page. Juno never installs anything.
+//! available") and the tray menu gets "Get Juno 0.2.0…": both open the release page. A small window under
+//! the panel and a row in Settings → General say so too, until this copy is updated. Juno never installs anything.
 //! Settings' check_updates (on by default) is read before every check, so turning it off stops the asking.
 
 use std::path::PathBuf;
@@ -16,6 +17,13 @@ static PAGE: Mutex<Option<String>> = Mutex::new(None);
 
 pub fn page() -> Option<String> {
     PAGE.lock().unwrap().clone()
+}
+
+/// The newer release to offer in the app, when Settings lets Juno check for updates (``open_page`` then opens its page).
+pub fn offered(home: &std::path::Path) -> Option<Release> {
+    let release = juno_core::settings::Settings::load(home).check_updates.then(|| updates::available(home)).flatten();
+    *PAGE.lock().unwrap() = release.as_ref().map(|r| r.url.clone());
+    release
 }
 
 pub fn open_page() {

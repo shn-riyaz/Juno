@@ -366,6 +366,9 @@ export component Panel inherits Window {
     property <float> shown: appear ? 1 : 0;
     animate shown { duration: appear ? 170ms : 120ms; easing: ease-out; }
 
+    // a newer Juno is out (Settings → General says so in a row of its own)
+    property <float> update-shown: Prefs.update != "" && !in-settings && !in-setup ? 1 : 0;
+    animate update-shown { duration: 240ms; easing: ease-out; }
     property <float> star-shown: star ? 1 : 0;
     animate star-shown { duration: 320ms; easing: ease-out; }
 
@@ -959,5 +962,47 @@ export component Panel inherits Window {
                 }
             }
         }
+    }
+
+    if update-shown > 0: Rectangle {
+        // a small plum window under the panel, in both themes, for as long as there is an update to download
+        x: (parent.width - self.width) / 2;
+        y: margin + panel-height + 3px + update-shown * 4px;
+        width: update-row.preferred-width;
+        height: 34px;
+        opacity: update-shown * shown;
+        border-radius: 17px;
+        background: update-touch.has-hover ? #4d2f5e : #422850;
+        animate background { duration: 120ms; }
+        border-width: 1px;
+        border-color: #ffffff24;
+        update-row := HorizontalLayout {
+            padding-left: 15px;
+            padding-right: 5px;
+            spacing: 11px;
+            Text {
+                text: "Juno " + Prefs.update + " is available";
+                color: #fff4ee;
+                font-size: 12.5px;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: update-label.preferred-width + 22px;
+                    height: 24px;
+                    border-radius: 12px;
+                    background: #ff7a59;
+                    update-label := Text {
+                        text: "Download";
+                        color: #2b1638;
+                        font-size: 12px;
+                        font-weight: 700;
+                    }
+                }
+            }
+        }
+        update-touch := TouchArea { mouse-cursor: pointer; clicked => { Prefs.action("get-update"); } }
     }
 }
