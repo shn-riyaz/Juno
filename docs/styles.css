@@ -168,6 +168,8 @@ figcaption { color: var(--text-3); font-size: 13.5px; text-align: center; max-wi
 .feature.flip .feature-copy { order: 2; }
 .feature-copy p { color: var(--text-2); font-size: 17px; margin: 14px 0 0; }
 
+.feature-media img { display: block; width: 100%; height: auto; border-radius: 18px; }
+
 /* AI tools */
 .wide-video { margin: 0 0 28px; }
 .cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
@@ -197,6 +199,8 @@ figcaption { color: var(--text-3); font-size: 13.5px; text-align: center; max-wi
 .steps b { color: var(--text); }
 .n { flex: none; width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center; font: 600 13.5px/1 var(--font);
   color: var(--on-accent); background: var(--accent); margin-top: 1px; }
+
+.mac { margin: 44px 0 0; padding-top: 36px; border-top: 1px solid var(--rim); }
 
 /* The Windows warning: why it shows, and what to click */
 .warn { margin: 22px 0 0; padding: 22px 22px 20px; border-radius: 18px; text-align: left; color: var(--text-2); font-size: 15px;

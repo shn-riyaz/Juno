@@ -3,13 +3,13 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Juno: fast file search for Windows</title>
-<meta name="description" content="Fast local file search for Windows. Find files by name, by the words inside them, or by meaning, including text in photos and video frames.">
+<title>Juno: fast file search for Windows and Mac</title>
+<meta name="description" content="Fast local file search for Windows and Mac. Find files by name, by the words inside them, or by meaning, including text in photos and video frames.">
 <meta name="color-scheme" content="dark light">
 <meta name="theme-color" content="#0e0a10" media="(prefers-color-scheme: dark)">
 <meta name="theme-color" content="#fbf6f2" media="(prefers-color-scheme: light)">
-<meta property="og:title" content="Juno: fast file search for Windows">
-<meta property="og:description" content="Find files by name, by the words inside them, or by meaning. Runs on your PC and works with Claude Code and other AI tools.">
+<meta property="og:title" content="Juno: fast file search for Windows and Mac">
+<meta property="og:description" content="Find files by name, by the words inside them, or by meaning. Runs on your computer and works with Claude Code and other AI tools.">
 <meta property="og:image" content="https://shn-riyaz.github.io/Juno/media/compare.jpg">
 <meta property="og:url" content="https://shn-riyaz.github.io/Juno/">
 <meta property="og:type" content="website">
@@ -50,19 +50,23 @@
   <!-- Hero -->
   <section class="hero">
     <div class="hero-copy rise">
-      <h1>Fast file search for Windows.</h1>
+      <h1>Fast file search for Windows and Mac.</h1>
       <p class="lede">Find files by name, by the words inside them, or by meaning. Even text in photos and video frames.
-        All on your PC.</p>
+        All on your computer.</p>
       <div class="cta-row">
-        <a class="btn btn-primary btn-lg js-download" href="https://github.com/shn-riyaz/Juno/releases/download/v0.2.5/Juno-0.2.5-win64.zip">
+        <a class="btn btn-primary btn-lg js-download" href="https://github.com/shn-riyaz/Juno/releases/download/v3.0.0/Juno-3.0.0-win64.zip">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 19.5h14"/></svg>
           Download for Windows
         </a>
-        <a class="btn btn-glass btn-lg" href="#features">See it work</a>
+        <a class="btn btn-glass btn-lg js-download-mac" href="https://github.com/shn-riyaz/Juno/releases/download/v3.0.0/Juno-3.0.0-macos-arm64.dmg">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 19.5h14"/></svg>
+          Download for Mac
+        </a>
       </div>
-      <p class="fine js-download-meta">Juno 0.2.5 · 64-bit zip, about 94 MB · no install or admin rights</p>
+      <p class="fine js-download-meta">Juno 3.0.0 · Windows 10 and 11, 64-bit zip, about 93 MB</p>
+      <p class="fine js-download-mac-meta">Juno 3.0.0 · macOS 14 or newer, Apple silicon, about 350 MB</p>
       <p class="fine js-downloads" hidden></p>
-      <p class="fine"><a href="#windows-warning">Windows may show a warning the first time. Here’s why, and what to click.</a></p>
+      <p class="fine">Your computer may warn you the first time. Here’s why, and what to click: <a href="#windows-warning">Windows</a>, <a href="#mac">Mac</a>.</p>
     </div>
 
     <figure class="hero-video rise rise-2">
@@ -81,6 +85,7 @@
   <section id="features" class="section">
     <header class="section-head reveal">
       <h2>Press <kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>L</kbd> and type.</h2>
+      <p class="sub">On a Mac it’s <kbd>⌥</kbd> <kbd>Space</kbd>.</p>
     </header>
 
     <article class="feature reveal">
@@ -94,6 +99,16 @@
           <source data-src="media/bankers.webm" type="video/webm">
           <source data-src="media/bankers.mp4" type="video/mp4">
         </video>
+      </div>
+    </article>
+
+    <article class="feature flip reveal">
+      <div class="feature-copy">
+        <h3>New on the Mac</h3>
+        <p>A Mac app of its own, on the same search engine as Windows. It’s new, so a few Windows features aren’t there yet.</p>
+      </div>
+      <div class="feature-media frame glass">
+        <img src="media/mac-search.png" width="1280" height="814" loading="lazy" alt="Juno on a Mac: searching 'budget' finds budget-review.docx, with a preview beside it">
       </div>
     </article>
   </section>
@@ -175,13 +190,13 @@
     <div class="download glass reveal">
       <img class="download-logo" src="media/logo-192.png" alt="" width="64" height="64" loading="lazy">
       <h2>Get Juno</h2>
-      <p class="sub">Free test build for Windows 10 and 11. Expect a few rough edges.</p>
-      <a class="btn btn-primary btn-lg js-download" href="https://github.com/shn-riyaz/Juno/releases/download/v0.2.5/Juno-0.2.5-win64.zip">
+      <p class="sub">Free test build for Windows 10 and 11, and Macs with Apple silicon. Expect a few rough edges.</p>
+      <a class="btn btn-primary btn-lg js-download" href="https://github.com/shn-riyaz/Juno/releases/download/v3.0.0/Juno-3.0.0-win64.zip">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 19.5h14"/></svg>
         Download for Windows
       </a>
-      <p class="fine js-download-meta">Juno 0.2.5 · 64-bit zip, about 94 MB</p>
-      <p class="fine"><a class="js-release-page" href="https://github.com/shn-riyaz/Juno/releases">Release notes and all versions</a></p>
+      <p class="fine js-download-meta">Juno 3.0.0 · 64-bit zip, about 93 MB</p>
+      <p class="fine"><a href="#mac">On a Mac?</a> · <a class="js-release-page" href="https://github.com/shn-riyaz/Juno/releases">Release notes and all versions</a></p>
 
       <ol class="steps">
         <li><span class="n">1</span><div><b>Unzip the whole folder</b> somewhere it can stay. Keep <code>Juno.exe</code> next to its <code>runtime</code> and <code>ocr</code> folders.</div></li>
@@ -202,8 +217,23 @@
         <p class="fine">Leave your antivirus on. If it names a specific threat, or the publisher or file name looks different, don’t run the file and <a href="https://github.com/shn-riyaz/Juno/issues">tell us</a>.</p>
         <p id="smart-app-control"><b>Smart App Control:</b> on PCs with it turned on there is no “Run anyway”. Windows may block Juno, or only its search engine (<code>llama-server.exe</code>), because they aren’t signed yet. If only the engine is blocked, Juno says so: search by name and text still works, but search by meaning and answers from a model on your PC don’t. The engine comes from <a href="https://github.com/ggml-org/llama.cpp">llama.cpp</a>, a widely used open-source project, and it is the same one as in the 0.2.2 zip that VirusTotal’s 66 scanners found nothing in. Windows can’t allow a single app. You can turn Smart App Control off in <b>Windows Security → App &amp; browser control → Smart App Control</b>, but that lowers the protection from every app, not just Juno. <a href="https://support.microsoft.com/en-us/topic/what-is-smart-app-control-285ea03d-fa88-4d56-882e-6698afdb7003">Microsoft’s questions and answers</a> explain how to turn it back on.</p>
       </div>
-      <p class="fine">Setup offers the search model (about 300 MB, once) and the picture search model (about 1 GB, recommended) for finding photos by what they show. Search by name and text works right away.</p>
-      <p class="fine">Used 0.1.0? Juno 0.2.5 keeps your settings, index and chats. Download the search model again in Settings, and click Update for connected AI tools.</p>
+
+      <div class="mac" id="mac">
+        <h2>Juno for Mac</h2>
+        <a class="btn btn-primary btn-lg js-download-mac" href="https://github.com/shn-riyaz/Juno/releases/download/v3.0.0/Juno-3.0.0-macos-arm64.dmg">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 19.5h14"/></svg>
+          Download for Mac
+        </a>
+        <p class="fine js-download-mac-meta">Juno 3.0.0 · macOS 14 or newer, Apple silicon, about 350 MB</p>
+        <ol class="steps">
+          <li><span class="n">1</span><div><b>Open the download</b> and double-click <b>Install Juno</b>.</div></li>
+          <li><span class="n">2</span><div><b>macOS will stop it the first time</b>, because Juno isn’t signed with an Apple certificate yet. Right-click <b>Install Juno</b> and choose <b>Open</b>, or go to <b>System Settings → Privacy &amp; Security → Open Anyway</b>.</div></li>
+          <li><span class="n">3</span><div><b>Slide the icon to install</b>, pick your folders, then press <kbd>⌥</kbd> <kbd>Space</kbd>.</div></li>
+        </ol>
+        <p class="fine">Intel Mac, or macOS 12 or 13? <a href="https://github.com/shn-riyaz/Juno/releases/tag/v0.2.5">Get 0.2.5</a>, the last version that runs there.</p>
+      </div>
+      <p class="fine">On Windows, setup offers the search model (about 300 MB, once) and the picture search model (about 1 GB, recommended) for finding photos by what they show. Search by name and text works right away.</p>
+      <p class="fine">Used 0.1.0 on Windows? Juno 3.0.0 keeps your settings, index and chats. Download the search model again in Settings, and click Update for connected AI tools.</p>
     </div>
   </section>
 </main>

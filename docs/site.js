@@ -22,12 +22,12 @@
   onScroll();
 
   /* ---------- Download: the zip downloads without leaving the page, which moves to what to do with it ---------- */
-  document.querySelectorAll('.js-download').forEach(function (a) {
+  document.querySelectorAll('.js-download, .js-download-mac').forEach(function (a) {
     a.addEventListener('click', function (e) {
       if (e.ctrlKey || e.shiftKey || e.metaKey || e.altKey) return; // opened elsewhere: stay here
       // offsetTop, not where it is drawn now: the section still slides up as it appears
       var top = -parseFloat(getComputedStyle(document.documentElement).scrollPaddingTop) || 0;
-      for (var el = document.querySelector('#download h2'); el; el = el.offsetParent) top += el.offsetTop;
+      for (var el = document.querySelector(a.classList.contains('js-download-mac') ? '#mac h2' : '#download h2'); el; el = el.offsetParent) top += el.offsetTop;
       window.scrollTo({ top: top, behavior: reduceMotion ? 'auto' : 'smooth' });
     });
   });
@@ -122,11 +122,12 @@
     else videos.forEach(function (v) { if (v.dataset.wasPlaying) { delete v.dataset.wasPlaying; play(v); } });
   });
 
-  /* ---------- Download: point at the newest Windows zip on GitHub Releases ----------
+  /* ---------- Download: point at the newest Windows zip and Mac dmg on GitHub Releases ----------
      The links in the HTML already work without this. GitHub's "latest" release can be a non-app release (the model
-     files), so instead of /releases/latest this looks through recent releases for the newest Juno-*-win64.zip. */
+     files), so instead of /releases/latest this looks through recent releases for the newest Juno-*-win64.zip and Juno-*-macos-arm64.dmg. */
   var REPO = 'shn-riyaz/Juno';
   var ASSET = /^Juno-(\d+(?:\.\d+)*)-win64\.zip$/;
+  var MAC_ASSET = /^Juno-(\d+(?:\.\d+)*)-macos-arm64\.dmg$/;
   /* Downloads: GitHub counts them for every file of a release (Windows and macOS, from here or from GitHub), so nothing
      about visitors is collected. A file deleted from a release takes its count with it: add it to DELETED first.
      Hidden until SHOW_DOWNLOADS is true; add ?downloads to the address to see it before that. */
@@ -150,35 +151,42 @@
     document.querySelectorAll('.js-download').forEach(function (a) { a.href = info.url; });
     document.querySelectorAll('.js-release-page').forEach(function (a) { a.href = info.page; });
     var mb = Math.round(info.size / 1e6);
-    var label = 'Juno ' + info.version + (info.prerelease ? ' test build' : '') + ' · 64-bit zip, about ' + mb + ' MB';
+    var label = 'Juno ' + info.version + (info.prerelease ? ' test build' : '') + ' · ';
     document.querySelectorAll('.js-download-meta').forEach(function (p, i) {
-      p.textContent = i === 0 ? label + ' · no install or admin rights' : label;
+      p.textContent = label + (i === 0 ? 'Windows 10 and 11, ' : '') + '64-bit zip, about ' + mb + ' MB';
+    });
+    var mac = info.mac;
+    if (!mac) return;
+    document.querySelectorAll('.js-download-mac').forEach(function (a) { a.href = mac.url; });
+    document.querySelectorAll('.js-download-mac-meta').forEach(function (p) {
+      p.textContent = 'Juno ' + mac.version + (mac.prerelease ? ' test build' : '') + ' · macOS 14 or newer, Apple silicon, about ' + Math.round(mac.size / 1e6) + ' MB';
     });
   }
-  function pick(releases) {
+  function pick(releases, name) {
     for (var i = 0; i < releases.length; i++) {
       var r = releases[i];
       if (r.draft) continue;
       for (var j = 0; j < (r.assets || []).length; j++) {
-        var m = ASSET.exec(r.assets[j].name);
+        var m = name.exec(r.assets[j].name);
         if (m) return { url: r.assets[j].browser_download_url, size: r.assets[j].size, version: m[1], prerelease: r.prerelease, page: r.html_url };
       }
     }
     return null;
   }
   try {
-    var cached = sessionStorage.getItem('juno-release-2');
+    var cached = sessionStorage.getItem('juno-release-3');
     if (cached) { applyRelease(JSON.parse(cached)); return; }
   } catch (e) {}
   if (!window.fetch) return;
   fetch('https://api.github.com/repos/' + REPO + '/releases?per_page=100', { headers: { Accept: 'application/vnd.github+json' } })
     .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
     .then(function (list) {
-      var info = pick(list);
+      var info = pick(list, ASSET);
       if (!info) return;
+      info.mac = pick(list, MAC_ASSET);
       info.downloads = countDownloads(list);
       applyRelease(info);
-      try { sessionStorage.setItem('juno-release-2', JSON.stringify(info)); } catch (e) {}
+      try { sessionStorage.setItem('juno-release-3', JSON.stringify(info)); } catch (e) {}
     })
     .catch(function () { /* keep the links written in the HTML */ });
 })();
