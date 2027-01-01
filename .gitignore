@@ -21,3 +21,11 @@ Thumbs.db
 
 # Private working notes for this PC (local paths): never commit
 docs/RUST_HANDOFF.md
+
+# Build output and models
+target/
+*.gguf
+*.onnx
+UI/JunoApp/.build/
+ocr-models/
+.build-cache/

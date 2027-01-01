@@ -23,6 +23,8 @@ mupdf-sys = "0.8"
 ureq = { version = "3", default-features = false, features = ["json", "native-tls-no-default"] }
 getrandom = "0.3"
 sha2 = "0.10"
+tar = "0.4"
+flate2 = "1"
 # Python code is chunked by its syntax tree (code_index.rs), as juno/code_search.py does with ast
 ruff_python_parser = { git = "https://github.com/astral-sh/ruff", tag = "0.17.7" }
 ruff_python_ast = { git = "https://github.com/astral-sh/ruff", tag = "0.17.7" }
@@ -44,6 +46,14 @@ tree-sitter-go = "0.25.0"
 tree-sitter-c-sharp = "0.25.2"
 mail-parser = "1.1.2"
 cfb = "0.17.0"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3"
+core-foundation = "0.10"
+core-graphics = "0.24"
 
 [target.'cfg(windows)'.dependencies]
 # Shortcuts (.lnk) through the shell's IShellLinkW, as juno/shortcut.py does: no PowerShell (Defender flags that)

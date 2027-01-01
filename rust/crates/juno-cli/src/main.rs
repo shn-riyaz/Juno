@@ -30,6 +30,8 @@
 //!
 //! The data folder is --home, else JUNO_HOME, else Juno's usual folder (the index the Python app keeps).
 
+mod serve;
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -62,6 +64,7 @@ Commands:
   bench QUERIES.txt [--repeat N] [--hybrid] [--home DIR]      measure search time per query
   memory [search [QUERY] [--kind clipboard|screenshot] [--limit N] [--keyword] | count | clear] [--home DIR]
                                                               search, count, or clear opt-in memory
+  serve [--home DIR]                                          long-lived JSON-lines server (the Mac app)
   batch QUERIES.txt [--weak] [--keyword] [--home DIR]         one JSON result line per query
   shortcut read PATH                                          inspect a .lnk shortcut (JSON)
 
@@ -166,6 +169,7 @@ fn run() -> Result<(), String> {
         }
         "" => Err(USAGE.into()),
         "--mcp" | "mcp" => juno_core::mcp::serve(&home).map_err(|e| e.to_string()),
+        "serve" => serve::run(home),
         "search" => {
             let mut options = SearchOptions::default();
             if let Some(v) = take_value(&mut args, "--limit")? {
@@ -306,11 +310,19 @@ fn run() -> Result<(), String> {
                     println!("{}", juno_core::keys::get_in(service, name));
                 }
                 "put" => {
-                    let value = args.get(3).ok_or("usage: juno-rs keys put SERVICE NAME VALUE")?;
+                    let value = args.get(3).ok_or("usage: juno-rs keys put SERVICE NAME VALUE|-")?;
                     if args.len() != 4 {
-                        return Err("usage: juno-rs keys put SERVICE NAME VALUE".into());
+                        return Err("usage: juno-rs keys put SERVICE NAME VALUE|-".into());
                     }
-                    juno_core::keys::put_in(service, name, value)?;
+                    // "-" reads the key from standard input, so it never sits in the command line where others can see it
+                    let value = if value == "-" {
+                        let mut text = String::new();
+                        std::io::Read::read_to_string(&mut std::io::stdin(), &mut text).map_err(|e| e.to_string())?;
+                        text.trim_end_matches(['\r', '\n']).to_string()
+                    } else {
+                        value.clone()
+                    };
+                    juno_core::keys::put_in(service, name, &value)?;
                 }
                 "delete" => {
                     if args.len() != 3 {
@@ -710,6 +722,15 @@ fn text(value: &serde_json::Value) -> String {
 }
 
 fn main() -> ExitCode {
+    // `juno-rs guard OWNER PROGRAM ARGS…`: how a Mac ends the engine when Juno ends (see mac::guard)
+    #[cfg(unix)]
+    {
+        let raw: Vec<String> = std::env::args().collect();
+        if raw.get(1).map(String::as_str) == Some("guard") && raw.len() >= 4 {
+            let owner = raw[2].parse().unwrap_or(0);
+            return ExitCode::from(juno_core::mac::guard(owner, &raw[3], &raw[4..]).clamp(0, 255) as u8);
+        }
+    }
     let result = run();
     match result {
         Ok(()) => ExitCode::SUCCESS,

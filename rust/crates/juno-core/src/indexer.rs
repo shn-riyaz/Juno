@@ -689,7 +689,7 @@ pub fn on_battery() -> bool {
         (unsafe { GetSystemPowerStatus(&mut status) }) != 0 && status.ACLineStatus == 0
     }
     #[cfg(not(windows))]
-    false
+    crate::mac::on_battery()
 }
 
 const BUSY_NOTE: &str = "Paused while a full-screen app or a call is on: text is searchable; the rest of indexing waits";
@@ -1776,6 +1776,7 @@ fn embed_missing(con: &mut Connection, embedder: &Embedder, stopping: &dyn Fn() 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::native;
 
     fn run(settings: &Settings) -> Summary {
         update(settings, None, &AtomicBool::new(false), &mut |_| {}).unwrap()
@@ -1862,8 +1863,8 @@ mod tests {
 
     #[test]
     fn names_and_secrets() {
-        assert_eq!(name_terms(r"C:\a\Q3_budget-final.xlsx"), "Q3 budget final xlsx");
-        assert_eq!(name_terms(r"C:\a\_x.txt"), " x txt");
+        assert_eq!(name_terms(native(r"C:\a\Q3_budget-final.xlsx")), "Q3 budget final xlsx");
+        assert_eq!(name_terms(native(r"C:\a\_x.txt")), " x txt");
         assert!(looks_secret("id_rsa"));
         assert!(looks_secret(".env.local"));
         assert!(looks_secret("server.pem"));

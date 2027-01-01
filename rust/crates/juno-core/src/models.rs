@@ -89,6 +89,7 @@ pub struct Build {
     pub urls: &'static [&'static str],
 }
 
+#[cfg(windows)]
 pub const BUILD: Build = Build {
     name: "llama-b12318",
     label: "llama.cpp b12318 (Vulkan)",
@@ -96,8 +97,41 @@ pub const BUILD: Build = Build {
     size: 38_052_654,
     unpacked: 94_131_485,
     sha256: "bbf0403e8608f8638073842c71a6e8ddeed6bc8aa5d89e4d569994d57ddc8a10",
-    // Windows only for now: the macOS build (a .tar.gz with Metal) comes with the Mac port
-    urls: if cfg!(windows) { &["https://github.com/ggml-org/llama.cpp/releases/download/b12318/llama-b12318-bin-win-vulkan-x64.zip"] } else { &[] },
+    urls: &["https://github.com/ggml-org/llama.cpp/releases/download/b12318/llama-b12318-bin-win-vulkan-x64.zip"],
+};
+
+/// macOS: a .tar.gz with Metal built in, one build per CPU (sizes and hashes as in juno/models.py).
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub const BUILD: Build = Build {
+    name: "llama-b12318",
+    label: "llama.cpp b12318 (Metal)",
+    zip: "llama-b12318-bin-macos-arm64.tar.gz",
+    size: 16_896_103,
+    unpacked: 42_403_782,
+    sha256: "c8de54b88616af7f76911608905ab4fd2e2343aefcdf997b4823f73ea7341f53",
+    urls: &["https://github.com/ggml-org/llama.cpp/releases/download/b12318/llama-b12318-bin-macos-arm64.tar.gz"],
+};
+
+#[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]
+pub const BUILD: Build = Build {
+    name: "llama-b12318",
+    label: "llama.cpp b12318 (Metal)",
+    zip: "llama-b12318-bin-macos-x64.tar.gz",
+    size: 12_639_522,
+    unpacked: 29_746_686,
+    sha256: "b318e1c1882a0c975a6bfa2212ae5ed01588e59d1d99b94b078abaebbe221b03",
+    urls: &["https://github.com/ggml-org/llama.cpp/releases/download/b12318/llama-b12318-bin-macos-x64.tar.gz"],
+};
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub const BUILD: Build = Build {
+    name: "llama-b12318",
+    label: "llama.cpp b12318",
+    zip: "llama-b12318.zip",
+    size: 0,
+    unpacked: 0,
+    sha256: "",
+    urls: &[],
 };
 
 const SERVER: &str = if cfg!(windows) { "llama-server.exe" } else { "llama-server" };
@@ -146,7 +180,7 @@ pub fn source(home: &Path, path: &Path) -> &'static str {
     if path.starts_with(home.join("models")) {
         return "juno";
     }
-    if path.starts_with(runtime::install_dir().join("models")) {
+    if path.starts_with(runtime::resource_dir().join("models")) {
         return "included";
     }
     let dev = ["JUNO_MODELS_DIR", "JUNO_EMBED_MODEL", "JUNO_PICTURE_MODEL", "JUNO_ANSWER_MODEL"];
@@ -269,8 +303,8 @@ fn free_space_at(path: &Path) -> u64 {
 }
 
 #[cfg(not(windows))]
-fn free_space_at(_path: &Path) -> u64 {
-    u64::MAX
+fn free_space_at(path: &Path) -> u64 {
+    crate::mac::free_space_at(path)
 }
 
 /// '1,234 MB' (Python's f'{size / 1e6:,.0f} MB').
@@ -526,6 +560,9 @@ pub fn unpack_engine(archive: &Path, target: &Path) -> Result<PathBuf, DownloadE
     let _ = std::fs::remove_dir_all(&temp);
     std::fs::create_dir_all(&temp).map_err(|e| failed(e.to_string()))?;
     let result = (|| {
+        if is_gzip(archive) {
+            return unpack_tar(archive, target, &temp);
+        }
         let bad = |e: zip::result::ZipError| failed(format!("The engine download is not a valid zip: {e}"));
         let mut bundle = zip::ZipArchive::new(File::open(archive).map_err(|e| failed(e.to_string()))?).map_err(bad)?;
         let mut members = vec![];
@@ -565,6 +602,59 @@ pub fn unpack_engine(archive: &Path, target: &Path) -> Result<PathBuf, DownloadE
     })();
     let _ = std::fs::remove_dir_all(&temp);
     result
+}
+
+fn is_gzip(path: &Path) -> bool {
+    let mut magic = [0u8; 2];
+    File::open(path).and_then(|mut f| f.read_exact(&mut magic)).is_ok() && magic == [0x1f, 0x8b]
+}
+
+/// The macOS engine: a tarball with one top folder whose libraries link to each other through symlinks. Every member
+/// is checked first (no path may leave the folder, no link may point out of it); then the top folder becomes `target`.
+fn unpack_tar(archive: &Path, target: &Path, temp: &Path) -> Result<PathBuf, DownloadError> {
+    let bad = |e: std::io::Error| failed(format!("The engine download is not a valid archive: {e}"));
+    let open = || -> Result<tar::Archive<flate2::read::GzDecoder<File>>, DownloadError> {
+        Ok(tar::Archive::new(flate2::read::GzDecoder::new(File::open(archive).map_err(|e| failed(e.to_string()))?)))
+    };
+    let inside = |path: &Path| path.is_relative() && path.components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
+    for entry in open()?.entries().map_err(bad)? {
+        let entry = entry.map_err(bad)?;
+        let path = entry.path().map_err(bad)?.into_owned();
+        let kind = entry.header().entry_type();
+        if !(kind.is_file() || kind.is_dir() || kind.is_symlink()) || !inside(&path) {
+            return Err(failed(format!("The engine download holds an unsafe path ({}); nothing was unpacked", path.display())));
+        }
+        if kind.is_symlink() {
+            let link = entry.link_name().map_err(bad)?.map(|l| l.into_owned()).unwrap_or_default();
+            // a link may only name a file beside it
+            if link.components().count() != 1 || !inside(&link) {
+                return Err(failed(format!("The engine download holds an unsafe link ({}); nothing was unpacked", path.display())));
+            }
+        }
+    }
+    for entry in open()?.entries().map_err(bad)? {
+        entry.map_err(bad)?.unpack_in(temp).map_err(bad)?;
+    }
+    let tops: Vec<PathBuf> = std::fs::read_dir(temp).map_err(bad)?.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    let top = if tops.len() == 1 && !temp.join(SERVER).exists() { tops[0].clone() } else { temp.to_path_buf() };
+    if !top.join(SERVER).is_file() {
+        return Err(failed(format!("The engine download has no {SERVER}")));
+    }
+    // the release's other command-line programs and the RPC library are not needed
+    for item in std::fs::read_dir(&top).map_err(bad)?.flatten() {
+        let name = item.file_name().to_string_lossy().to_lowercase();
+        let file_kind = item.file_type().map_err(bad)?;
+        let unneeded = name == "libggml-rpc.dylib"
+            || (file_kind.is_file() && !name.contains('.') && name != SERVER && !["license", "licence", "copying"].iter().any(|p| name.starts_with(p)));
+        if unneeded {
+            let _ = std::fs::remove_file(item.path());
+        }
+    }
+    if target.exists() {
+        std::fs::remove_dir_all(target).map_err(|e| failed(e.to_string()))?;
+    }
+    std::fs::rename(&top, target).map_err(|e| failed(e.to_string()))?;
+    Ok(target.to_path_buf())
 }
 
 /// Downloads the pinned llama.cpp build and unpacks llama-server.exe, its libraries and licence files into

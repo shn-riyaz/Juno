@@ -184,22 +184,23 @@ impl FolderWatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::native;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
     #[test]
     fn what_matters() {
-        let roots = [PathBuf::from(r"C:\docs")];
-        let ignore = [PathBuf::from(r"C:\docs\juno-data")];
-        assert!(matters(Path::new(r"C:\docs\report.docx"), &roots, &ignore));
-        assert!(matters(Path::new(r"C:\docs\a\b\notes.md"), &roots, &ignore));
-        assert!(matters(Path::new(r"C:\docs\new folder"), &roots, &ignore));
-        assert!(!matters(Path::new(r"C:\docs\.git\index"), &roots, &ignore));
-        assert!(!matters(Path::new(r"C:\docs\app\node_modules\x\y.js"), &roots, &ignore));
-        assert!(!matters(Path::new(r"C:\docs\~$report.docx"), &roots, &ignore));
-        assert!(!matters(Path::new(r"C:\docs\.env"), &roots, &ignore));
-        assert!(!matters(Path::new(r"C:\docs\juno-data\index.sqlite-wal"), &roots, &ignore));
-        assert!(!matters(Path::new(r"C:\elsewhere\file.txt"), &roots, &ignore));
+        let roots = [PathBuf::from(native(r"C:\docs"))];
+        let ignore = [PathBuf::from(native(r"C:\docs\juno-data"))];
+        assert!(matters(Path::new(native(r"C:\docs\report.docx")), &roots, &ignore));
+        assert!(matters(Path::new(native(r"C:\docs\a\b\notes.md")), &roots, &ignore));
+        assert!(matters(Path::new(native(r"C:\docs\new folder")), &roots, &ignore));
+        assert!(!matters(Path::new(native(r"C:\docs\.git\index")), &roots, &ignore));
+        assert!(!matters(Path::new(native(r"C:\docs\app\node_modules\x\y.js")), &roots, &ignore));
+        assert!(!matters(Path::new(native(r"C:\docs\~$report.docx")), &roots, &ignore));
+        assert!(!matters(Path::new(native(r"C:\docs\.env")), &roots, &ignore));
+        assert!(!matters(Path::new(native(r"C:\docs\juno-data\index.sqlite-wal")), &roots, &ignore));
+        assert!(!matters(Path::new(native(r"C:\elsewhere\file.txt")), &roots, &ignore));
     }
 
     /// Real changes on disk: one call per burst, after the folder is quiet; ignored changes give none.
@@ -217,6 +218,7 @@ mod tests {
         assert!(watcher.active());
         let settle = || std::thread::sleep(Duration::from_millis(900));
         settle();
+        calls.store(0, Ordering::SeqCst); // macOS may still report the folders made just before the watch began
         for i in 0..5 {
             std::fs::write(folder.join("sub").join(format!("note{i}.txt")), "hello").unwrap();
             std::thread::sleep(Duration::from_millis(50));

@@ -52,6 +52,7 @@ pub fn model_dir(home: &Path) -> Option<PathBuf> {
     if let Some(dir) = crate::runtime::program_dir(home) {
         places.push(dir.join("ocr"));
     }
+    places.push(crate::runtime::resource_dir().join("ocr"));
     if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
         places.push(dir.join("ocr"));
     }

@@ -1,0 +1,21 @@
+[package]
+name = "juno-installer"
+version = "0.1.0"
+edition = "2021"
+description = "Juno's slide-to-install window"
+
+[[bin]]
+name = "installer"
+path = "src/main.rs"
+
+[dependencies]
+slint = { version = "1.19", default-features = false, features = ["std", "compat-1-2", "accessibility", "backend-winit", "renderer-software"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSHapticFeedback"] }
+
+[build-dependencies]
+slint-build = "1.19"
+
+[workspace]

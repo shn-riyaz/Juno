@@ -1,4 +1,5 @@
 #!/bin/bash
+# The Python app, used up to 0.2.5; build-dmg.sh makes the Mac app since 3.0.0.
 # Build Juno for macOS: a universal Juno.app (Apple Silicon and Intel), ad-hoc signed, as .dmg and .zip.
 #
 #   packaging/build-mac.sh build              build this Mac's CPU into $OUT/dist-<arch>/Juno (run it on an arm64 Mac and

@@ -191,9 +191,7 @@ pub fn set_thread_background(on: bool) {
         );
     }
     #[cfg(not(windows))]
-    {
-        let _ = on;
-    }
+    crate::mac::set_thread_background(on);
 }
 
 /// Returns a short reason string when the user is in a fullscreen game, presentation, or busy app.
@@ -218,7 +216,7 @@ pub fn user_busy_reason() -> Option<&'static str> {
     }
     #[cfg(not(windows))]
     {
-        None
+        crate::mac::user_busy_reason()
     }
 }
 

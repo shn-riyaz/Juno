@@ -232,14 +232,26 @@ fn status_of(entry: Option<Value>) -> Status {
 }
 
 fn user_home() -> PathBuf {
-    std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from).unwrap_or_default()
+    if cfg!(windows) {
+        std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
+    } else {
+        std::env::var_os("HOME")
+    }
+    .map(PathBuf::from)
+    .unwrap_or_default()
 }
 
 fn appdata() -> PathBuf {
+    if cfg!(target_os = "macos") {
+        return user_home().join("Library").join("Application Support");
+    }
     std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| user_home().join("AppData").join("Roaming"))
 }
 
 fn localappdata() -> PathBuf {
+    if cfg!(target_os = "macos") {
+        return user_home().join("Library").join("Application Support");
+    }
     std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(|| user_home().join("AppData").join("Local"))
 }
 
@@ -595,7 +607,7 @@ pub fn running_programs() -> Vec<String> {
     }
     #[cfg(not(windows))]
     {
-        vec![]
+        crate::mac::running_programs()
     }
 }
 

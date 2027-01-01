@@ -358,8 +358,7 @@ pub fn message_box_ask(name: &str) -> Option<bool> {
     }
     #[cfg(not(windows))]
     {
-        let _ = name;
-        None
+        crate::mac::ask_tool(name)
     }
 }
 

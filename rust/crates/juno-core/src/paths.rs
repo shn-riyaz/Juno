@@ -31,7 +31,21 @@ pub fn normcase(path: &str) -> String {
 
 /// Python's `os.path.realpath`, without Windows' `\\?\` verbatim prefix; falls back to `path` if unresolvable.
 pub fn realpath(path: &Path) -> PathBuf {
-    dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    if let Ok(real) = dunce::canonicalize(path) {
+        return real;
+    }
+    // A path that doesn't exist (yet) still gets its existing parent resolved, so /var/x and /private/var/x compare equal.
+    let mut tail: Vec<&std::ffi::OsStr> = vec![];
+    let mut cur = path;
+    while let (Some(parent), Some(name)) = (cur.parent(), cur.file_name()) {
+        tail.push(name);
+        if let Ok(mut real) = dunce::canonicalize(parent) {
+            real.extend(tail.iter().rev());
+            return real;
+        }
+        cur = parent;
+    }
+    path.to_path_buf()
 }
 
 /// Python's `paths.canonical`: resolve symlinks/junctions and fold case/separators for comparison.

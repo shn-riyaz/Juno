@@ -10,8 +10,8 @@
 <p align="center">
   <a href="https://github.com/shn-riyaz/Juno/releases/latest"><img src="https://img.shields.io/github/v/release/shn-riyaz/Juno?style=flat-square&label=release&color=ff7a59&labelColor=2b1638" alt="Latest release"></a>
   <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-ff7a59?style=flat-square&labelColor=2b1638" alt="Windows 10 and 11">
-  <img src="https://img.shields.io/badge/macOS-12%2B-ff7a59?style=flat-square&labelColor=2b1638" alt="macOS 12 or newer">
-  <img src="https://img.shields.io/badge/Windows_app-Rust-ffb38a?style=flat-square&labelColor=2b1638" alt="The Windows app is written in Rust">
+  <img src="https://img.shields.io/badge/macOS-14%2B_Apple_silicon-ff7a59?style=flat-square&labelColor=2b1638" alt="macOS 14 or newer, Apple silicon">
+  <img src="https://img.shields.io/badge/Engine-Rust-ffb38a?style=flat-square&labelColor=2b1638" alt="The engine is written in Rust">
   <img src="https://img.shields.io/badge/MCP-ready-ffb38a?style=flat-square&labelColor=2b1638" alt="Works with MCP clients">
 </p>
 
@@ -110,8 +110,8 @@ The installers are too large for the repository itself, so they live there rathe
 | Platform | File | Use it for |
 | --- | --- | --- |
 | 🪟 Windows 10/11 (64-bit) | `Juno-<version>-win64.zip` | Unzip and run `Juno.exe` (about 94 MB). |
-| 🍎 macOS 12+ (Apple Silicon and Intel) | `Juno-<version>-macos-universal.dmg` | Open it and drag Juno to Applications. |
-| 🍎 macOS 12+ (Apple Silicon and Intel) | `Juno-<version>-macos-universal.zip` | Used by the one-line installer, `install.sh`. |
+| 🍎 macOS 14+ (Apple silicon) | `Juno-<version>-macos-arm64.dmg` | Open it and run **Install Juno** (about 350 MB, search model included). |
+| 🍎 Intel Macs, macOS 12 and 13 | `Juno-0.2.5-macos-universal.dmg` | The last version that runs there, on the [0.2.5 page](https://github.com/shn-riyaz/Juno/releases/tag/v0.2.5). |
 
 ## Install on Windows
 
@@ -175,8 +175,7 @@ the Visual Studio tools that MuPDF's C code needs), then make the release folder
 python packaging\build-windows.py --llama <llama.cpp b12318 Vulkan folder> --ocr <folder with the OCR models>
 ```
 
-The Python app in `juno/` still runs on Windows from source (`Setup-Juno.cmd`, Python 3.11 or newer), and it is
-what the Mac build packages.
+The Python app in `juno/` still runs on Windows from source (`Setup-Juno.cmd`, Python 3.11 or newer).
 
 </details>
 
@@ -184,91 +183,49 @@ No administrator rights needed. Juno starts hidden in the tray when you sign in 
 
 ## Install on a Mac
 
-One app, `Juno.app`, runs on Apple Silicon and Intel Macs (macOS 12 or newer). It is unsigned (no Apple Developer
-account), so it is ad-hoc signed only, and macOS needs a nudge the first time.
+Juno needs a Mac with Apple silicon (M1 or newer) and macOS 14 or newer. On an Intel Mac, or macOS 12 or 13, use
+[0.2.5](https://github.com/shn-riyaz/Juno/releases/tag/v0.2.5), the last version that runs there.
 
 ### One command (recommended)
 
-Open **Terminal** (<kbd>⌘</kbd>+<kbd>Space</kbd>, type `Terminal`, press Return), paste **one** of these lines and press
-Return. Each one installs `Juno.app` in Applications, removes the macOS quarantine flag (so there is no "Juno can't be
-opened" warning) and opens Juno. Run the same line again later to update.
-
-**Download and install the latest release (nothing else needed):**
+Open **Terminal**, paste this line and press Return. Run it again later to update.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/shn-riyaz/Juno/main/install.sh | bash
 ```
 
-Files downloaded with curl are not quarantined, so Gatekeeper stays quiet. The script puts `Juno.app` in
-`/Applications` (or `~/Applications`), closes a running Juno, replaces it, and opens it. `JUNO_VERSION=1.2.3` installs a
-specific release.
-
-**Clone the repository and install from it:**
+It puts the newest `Juno.app` in `/Applications` (or `~/Applications`) and opens it. A file downloaded this way isn't
+quarantined, so macOS doesn't stop it. On an older Mac it installs 0.2.5. `JUNO_VERSION=1.2.3` picks a version, and a
+`.dmg` you already have works too:
 
 ```bash
-git clone https://github.com/shn-riyaz/Juno.git && cd Juno && bash install.sh
+curl -fsSL https://raw.githubusercontent.com/shn-riyaz/Juno/main/install.sh | bash -s -- ~/Downloads/Juno-3.0.0-macos-arm64.dmg
 ```
-
-**From a file you already have.** To install or update from a `.dmg` or `.zip` (a path or a URL), for example one
-shared by a teammate, pass it to the script. It does the same steps and clears the quarantine flag:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/shn-riyaz/Juno/main/install.sh | bash -s -- ~/Downloads/Juno-1.2.3-macos-universal.dmg
-```
-
-(From a clone: `bash install.sh ~/Downloads/Juno-1.2.3-macos-universal.dmg`.)
-
-**Downloaded the `.dmg`? Install it with one command.** Download `Juno-<version>-macos-universal.dmg` from
-[Releases](https://github.com/shn-riyaz/Juno/releases/latest) (it lands in your Downloads folder), don't open it, and
-run this. It takes the newest Juno `.dmg` in Downloads, quits a running Juno, copies `Juno.app` into Applications,
-removes the quarantine and opens it. It needs nothing else, not even an internet connection:
-
-```bash
-DMG=$(ls -t ~/Downloads/Juno-*-macos-universal.dmg | head -n 1) && xattr -c "$DMG" && M=$(mktemp -d) && hdiutil attach "$DMG" -nobrowse -readonly -mountpoint "$M" >/dev/null && { pkill -f /Applications/Juno.app/Contents/; rm -rf /Applications/Juno.app; ditto "$M/Juno.app" /Applications/Juno.app; } && hdiutil detach "$M" >/dev/null && xattr -cr /Applications/Juno.app && open /Applications/Juno.app
-```
-
-> [!WARNING]
-> Don't start Juno from the mounted disk image: the image is read-only, so its quarantine can't be removed and macOS
-> keeps saying Apple "could not verify" Juno. Install it into Applications as above.
 
 ### By hand
 
-Download `Juno-<version>-macos-universal.dmg` (or `.zip`) from [Releases](https://github.com/shn-riyaz/Juno/releases)
-and drag Juno to Applications. A browser download is quarantined, so the first launch says Juno "can't be opened":
+Download `Juno-<version>-macos-arm64.dmg` from [Releases](https://github.com/shn-riyaz/Juno/releases/latest), open it,
+double-click **Install Juno** and slide the icon.
 
-- right-click Juno.app → **Open** → **Open**, or
-- in Terminal, remove the quarantine and open it in one go:
-
-  ```bash
-  xattr -cr /Applications/Juno.app && open /Applications/Juno.app
-  ```
-
-> [!TIP]
-> On macOS 15 and newer, if right-click → Open shows no Open button, use System Settings → Privacy & Security →
-> **Open Anyway**.
+> [!WARNING]
+> **macOS will stop the installer the first time.** Juno isn't signed with an Apple Developer certificate (it costs money
+> every year), so macOS can't tell who made it. Right-click **Install Juno** → **Open** → **Open**. If there is no Open
+> button, as on macOS 15 and newer, go to System Settings → Privacy & Security → **Open Anyway**.
 
 ### On a Mac
 
-Juno lives in the menu bar. <kbd>⌥</kbd>+<kbd>Space</kbd> (Option and Space) opens it. It needs no permission, and
-macOS leaves it free. Settings, the index and the log are in `~/Library/Application Support/Juno`. To remove Juno, quit
-it from the menu bar and delete `Juno.app` and that folder.
+<p align="center"><img src="docs/media/mac-search.png" width="760" alt="Juno on a Mac: searching 'budget' finds budget-review.docx, with a preview and Open, Show in Finder, Copy Path, Share and Ask Juno About This"></p>
 
-Setup offers the picture search model (about 1 GB, recommended) next to the search model, so photos can be found by
-describing them. On a Mac the Automatic theme follows macOS Light or Dark.
+<kbd>⌥</kbd>+<kbd>Space</kbd> brings up the Juno window from anywhere, and Juno stays in the menu bar when you close it.
+The search model and the models that read text in pictures come inside the app. The picture search model (about 1 GB) is
+in Settings → Models.
 
-<details>
-<summary><b>Other shortcuts on a Mac</b></summary>
+The Mac app is new in 3.0.0 and doesn't have everything the Windows app has yet: no quick panel, no chat history list, no
+clipboard memory, no "find similar", and a moved file is read again. [docs/MAC_PARITY.md](docs/MAC_PARITY.md) keeps the
+list.
 
-<kbd>⌘</kbd>+<kbd>Space</kbd> is Spotlight's; to use it for Juno, switch Spotlight's shortcut off first (System
-Settings → Keyboard → Keyboard Shortcuts → Spotlight), then set it in Juno's Settings. <kbd>⌘</kbd>+<kbd>⌥</kbd>+<kbd>Space</kbd>
-also works once Finder's "Show Finder search window" shortcut is off. <kbd>⌘</kbd>+<kbd>fn</kbd> can be typed as
-`"hotkey": "Ctrl+Fn"` in `settings.json`; it needs the Input Monitoring permission (System Settings → Privacy &
-Security), and macOS may require granting it again after each update.
-
-If the shortcut is taken, Juno falls back to <kbd>⌘</kbd>+<kbd>⌥</kbd>+<kbd>Space</kbd>, then
-<kbd>⌘</kbd>+<kbd>⌥</kbd>+<kbd>⇧</kbd>+<kbd>Space</kbd>, then <kbd>⌘</kbd>+<kbd>⌥</kbd>+<kbd>J</kbd>.
-
-</details>
+Settings, the index and the log are in `~/Library/Application Support/Juno`. To remove Juno, quit it from the menu bar
+and delete `Juno.app` and that folder.
 
 <details>
 <summary><b>Memory use on a Mac</b></summary>
@@ -283,7 +240,7 @@ if even that does not fit. Change the share with `"memory_limit_percent"` in `se
 
 ## Use
 
-- **Track folders:** Settings → Folders → Add a folder… (on a Mac: Settings → Tracked folders → Track folder…). New,
+- **Track folders:** Settings → Folders → Add a folder… (on a Mac: **Folders** in the sidebar). New,
   changed and deleted files are picked up automatically. On Windows the same page shows how far indexing is, and a
   notification says when files are ready to search (there is a switch for it there).
   For privacy Juno won't track whole drives, your user folder, Windows, Program Files or AppData, and it skips hidden
@@ -296,18 +253,20 @@ if even that does not fit. Change the share with `"memory_limit_percent"` in `se
 | | Windows | macOS |
 | --- | --- | --- |
 | Open Juno | <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>L</kbd> | <kbd>⌥</kbd>+<kbd>Space</kbd> |
-| Open the selected result | <kbd>Enter</kbd> | <kbd>Enter</kbd> |
-| Show it in its folder | <kbd>Ctrl</kbd>+<kbd>Enter</kbd> | <kbd>⌘</kbd>+<kbd>Enter</kbd> |
-| Filter by kind | <kbd>Alt</kbd>+<kbd>1</kbd> … <kbd>Alt</kbd>+<kbd>7</kbd> | <kbd>⌥</kbd>+<kbd>1</kbd> … <kbd>⌥</kbd>+<kbd>7</kbd> |
-| Filter by date | <kbd>Alt</kbd>+<kbd>D</kbd> | <kbd>⌥</kbd>+<kbd>D</kbd> |
-| Ask | <kbd>Tab</kbd>, or the **Ask Juno** button in the search bar | <kbd>⌘</kbd>+<kbd>2</kbd> or <kbd>Tab</kbd> |
-| Copy the path, look for changed files | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>C</kbd>, <kbd>Ctrl</kbd>+<kbd>R</kbd> | |
-| New chat, chat history | <kbd>Ctrl</kbd>+<kbd>N</kbd>, <kbd>Ctrl</kbd>+<kbd>H</kbd> | |
-| Settings | <kbd>Ctrl</kbd>+<kbd>,</kbd> | <kbd>⌘</kbd>+<kbd>3</kbd> |
-| Hide the panel | <kbd>Esc</kbd> | <kbd>Esc</kbd> |
+| Open the selected result | <kbd>Enter</kbd> | **Open** |
+| Show it in its folder | <kbd>Ctrl</kbd>+<kbd>Enter</kbd> | **Show in Finder** |
+| Filter by kind | <kbd>Alt</kbd>+<kbd>1</kbd> … <kbd>Alt</kbd>+<kbd>7</kbd> | the buttons under the search bar |
+| Filter by date | <kbd>Alt</kbd>+<kbd>D</kbd> | |
+| Search | | <kbd>⌘</kbd>+<kbd>1</kbd> or <kbd>⌘</kbd>+<kbd>K</kbd> |
+| Ask | <kbd>Tab</kbd>, or the **Ask Juno** button in the search bar | <kbd>⌘</kbd>+<kbd>2</kbd> |
+| Copy the path | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>C</kbd> | **Copy Path** |
+| Look for changed files | <kbd>Ctrl</kbd>+<kbd>R</kbd> | <kbd>⌘</kbd>+<kbd>⇧</kbd>+<kbd>R</kbd> |
+| New chat, chat history | <kbd>Ctrl</kbd>+<kbd>N</kbd>, <kbd>Ctrl</kbd>+<kbd>H</kbd> | **New Chat** |
+| Settings | <kbd>Ctrl</kbd>+<kbd>,</kbd> | <kbd>⌘</kbd>+<kbd>,</kbd> |
+| Hide the panel | <kbd>Esc</kbd> | |
 
-On Windows, change the shortcut in Settings → General (or in setup). On a Mac the same keys use <kbd>⌘</kbd> for
-<kbd>Ctrl</kbd> and <kbd>⌥</kbd> for <kbd>Alt</kbd>, and Juno sits in the menu bar instead of the tray.
+On Windows, change the shortcut in Settings → General (or in setup). On a Mac, Settings → Shortcuts changes
+the others; <kbd>⌥</kbd>+<kbd>Space</kbd> is fixed for now.
 
 ### Only on Windows
 
@@ -387,34 +346,40 @@ Search is SQLite FTS5 (BM25) plus EmbeddingGemma 2 vectors, merged by reciprocal
 
 | Path | What it is |
 | --- | --- |
-| `rust/` | The Windows app in Rust: `juno-core` (indexing, search, answers, the MCP server), `juno-app` (the panel, in Slint) and `juno-cli` (`juno-rs`). |
-| `juno/` | The Python app: what the Mac build packages, and the reference the Rust app is checked against. `juno/macos.py` (system settings) and `juno/macdialog.py` (native dialogs) are Mac only. |
-| `install.sh` | Mac installer and updater: downloads the newest `.zip` from Releases, or installs a `.dmg`/`.zip` you pass it. |
-| `packaging/build-mac.sh` | Builds `Juno.app` on a Mac and makes the `.dmg` and `.zip`. |
+| `rust/` | The engine both apps use, `juno-core` (indexing, search, answers, the MCP server), the Windows app `juno-app` (the panel, in Slint) and `juno-cli` (`juno-rs`, which the Mac app runs). |
+| `UI/JunoApp/` | The Mac app, in SwiftUI. |
+| `installer/` | The **Install Juno** window in the Mac `.dmg`. |
+| `juno/` | The older Python app: the Mac version up to 0.2.5, and the reference the Rust app is checked against. |
+| `install.sh` | Mac installer and updater: downloads the newest version that runs on that Mac, or installs a `.dmg`/`.zip` you pass it. |
+| `packaging/build-dmg.sh` | Builds `Juno.app` on a Mac and makes the `.dmg`; `packaging/test-dmg.sh` tests it. |
 | `packaging/build-windows.py` | Makes the Windows release folder and zip from the Rust build. |
 | `packaging/build.cmd` | Builds the Python app's Windows folder (before 0.2.0). |
-| `.github/workflows/release-mac.yml` | Builds the Mac `.dmg` and `.zip` on GitHub and attaches them to the release when a `v*` tag is pushed. |
-| `tests/` | Unit tests (`tests/test_hotkey.py` covers the Mac shortcuts). |
+| `.github/workflows/release-mac.yml` | Builds and tests the Mac `.dmg` on GitHub and attaches it to the release when a `v*` tag is pushed. |
+| `tests/` | Unit tests (`tests/serve_test.py` drives the engine the way the Mac app does). |
 | `docs/` | The project site, plus the README's images (`docs/readme/` holds the pixel-art banner, icons and dividers). |
 
 ### Cut a release
 
-Push a tag named `v<major>.<minor>.<patch>`:
+Set the version in `rust/Cargo.toml`, then push a tag with the same number:
 
 ```
 git tag v1.2.3 && git push origin v1.2.3
 ```
 
-[.github/workflows/release-mac.yml](.github/workflows/release-mac.yml) builds Apple Silicon and Intel on GitHub's Mac
-runners, joins them into one universal `Juno.app`, ad-hoc signs it (`codesign --force --deep -s -`), and attaches
-`Juno-1.2.3-macos-universal.dmg` and `.zip` to the release. The version comes from the tag (it replaces `__version__` for
-the build only). To build on a Mac yourself, run `packaging/build-mac.sh build` on an Apple Silicon Mac and on an Intel
-Mac, put both `build/mac/dist-*` folders on one of them, then run `packaging/build-mac.sh assemble <version>`. A build
-with only one CPU runs on that kind of Mac only.
+[.github/workflows/release-mac.yml](.github/workflows/release-mac.yml) builds the Mac app on GitHub, runs its tests and
+attaches `Juno-1.2.3-macos-arm64.dmg` to the release (a draft if there is none yet). Run it by hand from the Actions tab
+to get the `.dmg` without a release. To build on your own Mac:
+
+```
+./packaging/fetch-ocr.sh
+JUNO_MODELS=/path/to/models ./packaging/build-dmg.sh
+```
+
+`JUNO_MODELS` is a folder with `embeddinggemma-2/embeddinggemma-2-text-q8_0.gguf` in it.
 
 The Windows zip is built on a Windows PC (see [Build it yourself](#install-on-windows)) and attached to the same release:
-`gh release upload v1.2.3 dist\Juno-1.2.3-win64.zip`. Set the version in `rust/Cargo.toml` first; the app compares it
-with the newest release to say when a newer Juno is out.
+`gh release upload v1.2.3 dist\Juno-1.2.3-win64.zip`. The app compares its version with the
+newest release to say when a newer Juno is out.
 
 <p align="center"><img src="docs/readme/divider.svg" width="880" alt=""></p>
 

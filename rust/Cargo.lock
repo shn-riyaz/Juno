@@ -1022,7 +1022,20 @@ checksum = "c07782be35f9e1140080c6b96f0d44b739e2278479f64e02fdab4e32dfd8b081"
 dependencies = [
  "bitflags 1.3.2",
  "core-foundation 0.9.4",
- "core-graphics-types",
+ "core-graphics-types 0.1.3",
+ "foreign-types 0.5.0",
+ "libc",
+]
+
+[[package]]
+name = "core-graphics"
+version = "0.24.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fa95a34622365fa5bbf40b20b75dba8dfa8c94c734aea8ac9a5ca38af14316f1"
+dependencies = [
+ "bitflags 2.13.2",
+ "core-foundation 0.10.1",
+ "core-graphics-types 0.2.0",
  "foreign-types 0.5.0",
  "libc",
 ]
@@ -1035,6 +1048,17 @@ checksum = "45390e6114f68f718cc7a830514a96f903cccd70d02a8f6d9f643ac4ba45afaf"
 dependencies = [
  "bitflags 1.3.2",
  "core-foundation 0.9.4",
+ "libc",
+]
+
+[[package]]
+name = "core-graphics-types"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3d44a101f213f6c4cdc1853d4b78aef6db6bdfa3468798cc1d9912f4735013eb"
+dependencies = [
+ "bitflags 2.13.2",
+ "core-foundation 0.10.1",
  "libc",
 ]
 
@@ -3028,6 +3052,7 @@ dependencies = [
 name = "juno-cli"
 version = "3.0.0"
 dependencies = [
+ "chrono",
  "juno-core",
  "serde_json",
 ]
@@ -3039,13 +3064,17 @@ dependencies = [
  "caseless",
  "cfb",
  "chrono",
+ "core-foundation 0.10.1",
+ "core-graphics 0.24.0",
  "dunce",
  "encoding_rs",
  "fancy-regex",
+ "flate2",
  "getrandom 0.3.4",
  "html-escape",
  "image",
  "jpeg-encoder",
+ "libc",
  "mail-parser",
  "mupdf-sys",
  "notify",
@@ -3056,10 +3085,12 @@ dependencies = [
  "ruff_python_parser",
  "ruff_text_size",
  "rusqlite",
+ "security-framework",
  "serde",
  "serde_json",
  "sha1",
  "sha2",
+ "tar",
  "toml",
  "tree-sitter",
  "tree-sitter-c-sharp",
@@ -6971,7 +7002,7 @@ dependencies = [
  "cfg_aliases",
  "concurrent-queue",
  "core-foundation 0.9.4",
- "core-graphics",
+ "core-graphics 0.23.2",
  "cursor-icon",
  "dpi",
  "js-sys",

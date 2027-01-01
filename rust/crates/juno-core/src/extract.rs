@@ -848,12 +848,13 @@ pub fn python_float(f: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::native;
 
     #[test]
     fn suffixes_and_support() {
-        assert_eq!(suffix(r"C:\a\Report.PDF"), ".pdf");
-        assert_eq!(suffix(r"C:\a\.env"), "");
-        assert_eq!(suffix(r"C:\a\name."), ".");
+        assert_eq!(suffix(native(r"C:\a\Report.PDF")), ".pdf");
+        assert_eq!(suffix(native(r"C:\a\.env")), "");
+        assert_eq!(suffix(native(r"C:\a\name.")), ".");
         assert_eq!(unsupported_reason("a.doc").unwrap(), "Old .doc format — save it as DOCX to make it searchable");
         assert_eq!(unsupported_reason("a.exe").unwrap(), ".exe can’t be searched");
         assert_eq!(unsupported_reason("README").unwrap(), "Files without an extension can’t be searched");

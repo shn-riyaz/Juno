@@ -7,7 +7,10 @@
 #
 # To install from a file you already have (a .zip or .dmg), pass its path or a download URL:
 #
-#   bash install.sh ~/Downloads/Juno-1.2.3-macos-universal.dmg
+#   bash install.sh ~/Downloads/Juno-3.0.0-macos-arm64.dmg
+#
+# Apple silicon with macOS 14 or newer gets the newest Juno. Intel Macs and macOS 12 or 13 get 0.2.5, the last version
+# that runs there.
 #
 #   JUNO_VERSION=1.2.3   install that release instead of the latest
 #   JUNO_DIR=~/Apps      install there instead of /Applications (or ~/Applications when /Applications is not writable)
@@ -16,37 +19,43 @@ set -euo pipefail
 REPO=shn-riyaz/Juno
 [ "$(uname -s)" = Darwin ] || { echo "Juno's installer is for macOS." >&2; exit 1; }
 
+if [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ] && [ "$(sw_vers -productVersion | cut -d. -f1)" -ge 14 ]; then
+  asset='macos-arm64\.dmg'
+else
+  asset='macos-universal\.zip'
+fi
+
 src="${1:-}"
 src_clean="${src%%\?*}"
 if [ -z "$src" ]; then
   if [ -n "${JUNO_VERSION:-}" ]; then
     api="https://api.github.com/repos/$REPO/releases/tags/v${JUNO_VERSION#v}"
   else
-    api="https://api.github.com/repos/$REPO/releases?per_page=20"
+    api="https://api.github.com/repos/$REPO/releases?per_page=100"
   fi
   auth=()
   [ -z "${GITHUB_TOKEN:-}" ] || auth=(-H "Authorization: Bearer $GITHUB_TOKEN")
 
   echo "Looking for the Juno release..."
   release="$(curl -fsSL ${auth[@]+"${auth[@]}"} "$api")" || { echo "Could not read $api" >&2; exit 1; }
-  url="$(printf '%s' "$release" | /usr/bin/perl -MJSON::PP -0777 -ne '
+  url="$(printf '%s' "$release" | ASSET="$asset" /usr/bin/perl -MJSON::PP -0777 -ne '
     my $data = eval { decode_json($_) };
     exit 1 unless $data;
     my @releases = ref($data) eq "ARRAY" ? @$data : ($data);
     for my $r (@releases) {
       next if $r->{draft};
       for my $a (@{$r->{assets} || []}) {
-        if (($a->{name} || "") =~ /macos-universal\.zip$/ && $a->{browser_download_url}) {
+        if (($a->{name} || "") =~ /$ENV{ASSET}$/ && $a->{browser_download_url}) {
           print $a->{browser_download_url}, "\n";
           exit 0;
         }
       }
     }
   ')"
-  [ -n "$url" ] || { echo "No release with a Mac download was found." >&2; exit 1; }
-  version="$(basename "${url%%\?*}" | sed 's/^Juno-\(.*\)-macos-universal\.zip$/\1/')"
+  [ -n "$url" ] || { echo "No release with a download for this Mac was found." >&2; exit 1; }
+  version="$(basename "${url%%\?*}" | sed 's/^Juno-\(.*\)-macos-.*$/\1/')"
 else
-  version="$(basename "$src_clean" | sed -n 's/^Juno-\(.*\)-macos-universal\..*$/\1/p')"
+  version="$(basename "$src_clean" | sed -n 's/^Juno-\(.*\)-macos-.*$/\1/p')"
   version="${version:-local}"
 fi
 
@@ -81,8 +90,8 @@ case "$src" in
     src_clean="$src" ;;
   "")
     echo "Downloading Juno $version (a few hundred MB)..."
-    curl -fL --progress-bar -o "$tmp/Juno.zip" "$url"
-    src="$tmp/Juno.zip"
+    src="$tmp/$(basename "$url")"
+    curl -fL --progress-bar -o "$src" "$url"
     src_clean="$src" ;;
   *) [ -f "$src" ] || { echo "No such file: $src" >&2; exit 1; } ;;
 esac
@@ -101,14 +110,14 @@ esac
 
 juno_pids() {
   for target in "$dest" /Applications/Juno.app "$HOME/Applications/Juno.app"; do
-    pgrep -f "$target/Contents/Resources/" 2>/dev/null || true
+    pgrep -f "$target/Contents/" 2>/dev/null || true
   done
 }
 
 if [ -n "$(juno_pids)" ]; then
   echo "Closing the running Juno..."
   for target in "$dest" /Applications/Juno.app "$HOME/Applications/Juno.app"; do
-    pkill -f "$target/Contents/Resources/" 2>/dev/null || true
+    pkill -f "$target/Contents/" 2>/dev/null || true
   done
   for _ in $(seq 1 12); do
     [ -z "$(juno_pids)" ] && break
@@ -116,7 +125,7 @@ if [ -n "$(juno_pids)" ]; then
   done
   if [ -n "$(juno_pids)" ]; then
     for target in "$dest" /Applications/Juno.app "$HOME/Applications/Juno.app"; do
-      pkill -9 -f "$target/Contents/Resources/" 2>/dev/null || true
+      pkill -9 -f "$target/Contents/" 2>/dev/null || true
     done
     sleep 0.5
   fi

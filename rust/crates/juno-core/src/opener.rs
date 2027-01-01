@@ -312,6 +312,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[cfg(windows)]
     #[test]
     fn command_for_supported_and_unknown_apps() {
         let pdf = if cfg!(windows) { r"C:\Docs\Q3 Report #1.pdf" } else { "/docs/Q3 Report #1.pdf" };

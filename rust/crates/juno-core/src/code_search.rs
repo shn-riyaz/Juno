@@ -605,6 +605,7 @@ impl CodeIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::native;
 
     #[test]
     fn words() {
@@ -613,7 +614,7 @@ mod tests {
         assert_eq!(split_identifier("HTTPServer2"), ["http", "server", "2"]);
         assert_eq!(query_terms("where is the IndexBusy error raised"), ["index", "busy", "error", "raised"]);
         assert_eq!(named_symbols("what calls Index.search and _embed_missing() or run()"), ["_embed_missing", "run", "search"]);
-        assert!(is_test(r"C:\code\tests\helpers.py") && is_test("test_x.py") && !is_test(r"C:\code\juno\index.py"));
+        assert!(is_test(native(r"C:\code\tests\helpers.py")) && is_test("test_x.py") && !is_test(native(r"C:\code\juno\index.py")));
         assert_eq!(split_lines("a\r\nb\rc\n"), ["a", "b", "c"]);
     }
 }

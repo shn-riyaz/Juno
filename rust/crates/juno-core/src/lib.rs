@@ -37,7 +37,15 @@ pub mod usn;
 pub mod vision;
 pub mod watcher;
 pub mod win_native;
+#[cfg(not(windows))]
+pub mod mac;
 
 pub use index::{Excerpt, Index, LiveIndex, SearchOptions, SearchResult};
 pub use indexer::{update, update_with, Progress, Summary};
 pub use settings::{data_home, Settings};
+
+/// Test helper: writes a Windows-style test path in the current platform's form.
+#[cfg(test)]
+pub fn native(path: &'static str) -> &'static str {
+    if cfg!(windows) { path } else { Box::leak(path.replacen("C:\\", "/", 1).replace('\\', "/").into_boxed_str()) }
+}

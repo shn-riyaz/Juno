@@ -974,6 +974,7 @@ pub fn remove(db: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::native;
 
     const SOURCE: &str = r#""""A module."""
 import os
@@ -1035,9 +1036,9 @@ class Thing(Base):
         let long: String = (1..=130).map(|i| format!("line {i}\n")).collect();
         let parts = window_chunks(&long);
         assert_eq!(parts.iter().map(|c| (c.start, c.end)).collect::<Vec<_>>(), [(1, 60), (51, 110), (101, 130)]);
-        assert!(is_code(r"C:\code\juno\index.py") && !is_code(r"C:\code\node_modules\x.js") && !is_code(r"C:\code\a.txt"));
+        assert!(is_code(native(r"C:\code\juno\index.py")) && !is_code(native(r"C:\code\node_modules\x.js")) && !is_code(native(r"C:\code\a.txt")));
         assert_eq!(code_words("IndexBusy x_y HTTPServer IndexBusy"), "index busy http server");
-        assert_eq!(names_column(r"C:\code\code_search.py", "CodeIndex.update_root"), "CodeIndex.update_root code index update root code search py");
+        assert_eq!(names_column(native(r"C:\code\code_search.py"), "CodeIndex.update_root"), "CodeIndex.update_root code index update root code search py");
         assert_eq!(Lines::new("a\r\nb\rc\nd").line(TextSize::from(7)), 4);
     }
 

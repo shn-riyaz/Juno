@@ -112,6 +112,18 @@ pub(crate) fn install_dir() -> PathBuf {
     std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default()
 }
 
+/// Where a build keeps its data files (models, OCR models): beside the program, or in an app bundle's Resources folder
+/// when the program sits in the bundle's Helpers folder.
+pub(crate) fn resource_dir() -> PathBuf {
+    let here = install_dir();
+    if here.file_name().is_some_and(|n| n == "Helpers") {
+        if let Some(resources) = here.parent().map(|p| p.join("Resources")).filter(|p| p.is_dir()) {
+            return resources;
+        }
+    }
+    here
+}
+
 /// JUNO_LLAMA_DIR (tests, development) → the install folder's runtime\llama → JUNO_HOME\runtime\llama-<build>.
 pub fn program_dir(home: &Path) -> Option<PathBuf> {
     let candidates =
@@ -190,7 +202,7 @@ pub fn find_answer_model(home: &Path) -> Option<PathBuf> {
 }
 
 fn find_file(home: &Path, file: &ModelFile) -> Option<PathBuf> {
-    for path in [home.join("models").join(file.folder).join(file.name), install_dir().join("models").join(file.folder).join(file.name)] {
+    for path in [home.join("models").join(file.folder).join(file.name), resource_dir().join("models").join(file.folder).join(file.name)] {
         if std::fs::metadata(&path).is_ok_and(|m| m.len() == file.size) {
             return Some(path);
         }
@@ -398,7 +410,19 @@ pub use win::process_created;
 
 #[cfg(not(windows))]
 pub fn process_created(pid: u32) -> Option<u64> {
-    Path::new(&format!("/proc/{pid}")).exists().then_some(0)
+    crate::mac::process_created(pid)
+}
+
+/// Physical memory in MiB, or None when the system won't say.
+pub fn total_memory_mib() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        win::total_memory_mib()
+    }
+    #[cfg(not(windows))]
+    {
+        crate::mac::total_memory_mib()
+    }
 }
 
 /// One starter per role across processes: the lock file Python's msvcrt.locking also takes.
@@ -508,6 +532,18 @@ fn new_key() -> String {
 
 // ------------------------------------------------------------------- server
 
+/// The command that starts the engine program. On a Mac there is no job object, so a small guard process (`juno-rs
+/// guard`) runs the server and ends it when this process ends, however it ends, even by kill -9.
+fn guarded(program: PathBuf) -> Command {
+    #[cfg(unix)]
+    if let Some(guard) = crate::mac::guard_program() {
+        let mut command = Command::new(guard);
+        command.arg("guard").arg(std::process::id().to_string()).arg(program);
+        return command;
+    }
+    Command::new(program)
+}
+
 /// One llama-server process started by this process (it ends with this process).
 struct Server {
     role: String,
@@ -526,7 +562,7 @@ impl Server {
             let (port, key) = (free_port()?, new_key());
             let log = File::create(&log_path).map_err(|e| other(e.to_string()))?;
             let started = Instant::now();
-            let mut command = Command::new(command(home)?);
+            let mut command = guarded(command(home)?);
             command
                 .args(&args)
                 .args(["--host", "127.0.0.1", "--port", &port.to_string()])
@@ -604,6 +640,8 @@ impl Server {
     fn stop(&mut self) {
         if let Some(mut child) = self.child.take() {
             let pid = child.id();
+            #[cfg(unix)]
+            crate::mac::end_gracefully(&mut child);
             let _ = child.kill(); // Python terminates (the same TerminateProcess on Windows)
             let _ = child.wait();
             remove_record(&self.home, &self.role, pid);
@@ -884,8 +922,7 @@ impl Runtime {
             let cfg = self.config.lock().unwrap();
             (cfg.answer_context, cfg.memory_limit_percent)
         };
-        #[cfg(windows)]
-        if let (Some(percent), Some(total)) = (memory_limit_percent, win::total_memory_mib()) {
+        if let (Some(percent), Some(total)) = (memory_limit_percent, total_memory_mib()) {
             let room = (total * percent.clamp(5, 100) / 100).saturating_sub(APP_OVERHEAD_MIB);
             if room < ANSWER_NEED_MIB {
                 return answer_context.min(if room >= 3300 { 4096 } else { 2048 });
@@ -898,8 +935,7 @@ impl Runtime {
     /// Whether the memory budget leaves room for the picture projector.
     fn pictures_fit(&self) -> bool {
         let memory_limit_percent = self.config.lock().unwrap().memory_limit_percent;
-        #[cfg(windows)]
-        if let (Some(percent), Some(total)) = (memory_limit_percent, win::total_memory_mib()) {
+        if let (Some(percent), Some(total)) = (memory_limit_percent, total_memory_mib()) {
             return (total * percent.clamp(5, 100) / 100).saturating_sub(APP_OVERHEAD_MIB) >= NEED_PICTURES_MIB;
         }
         let _ = memory_limit_percent;
@@ -908,8 +944,7 @@ impl Runtime {
 
     fn fit_budget(&self, role: &str) -> Result<(), ServerError> {
         let memory_limit_percent = self.config.lock().unwrap().memory_limit_percent;
-        #[cfg(windows)]
-        if let (Some(percent), Some(total)) = (memory_limit_percent, win::total_memory_mib()) {
+        if let (Some(percent), Some(total)) = (memory_limit_percent, total_memory_mib()) {
             let budget = total * percent.clamp(5, 100) / 100;
             if role == "answer" {
                 if budget.saturating_sub(APP_OVERHEAD_MIB) < 2800 {

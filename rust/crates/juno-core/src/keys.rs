@@ -1,4 +1,4 @@
-//! API keys in Windows Credential Manager, where the Python app's keyring keeps them (service 'Juno', the old
+//! API keys in Windows Credential Manager (the macOS Keychain on a Mac), where the Python app's keyring keeps them (service 'Juno', the old
 //! service 'Alfred' read as a fallback). ``put`` and ``delete`` write them as keyring does, so both apps share them.
 //!
 //! keyring's Windows backend stores a generic credential whose target is the service name when it holds the only
@@ -45,6 +45,11 @@ fn read(_target: &str) -> Option<(String, String)> {
 }
 
 fn get_from(service: &str, name: &str) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        return keychain::get(service, name).filter(|s| !s.is_empty());
+    }
+    #[allow(unreachable_code)]
     match read(service) {
         Some((user, secret)) if user == name => Some(secret),
         _ => read(&format!("{name}@{service}")).map(|(_, secret)| secret),
@@ -119,6 +124,11 @@ pub fn put_in(service: &str, name: &str, value: &str) -> Result<(), String> {
         delete_in(&[service], name);
         return Ok(());
     }
+    #[cfg(target_os = "macos")]
+    {
+        return keychain::set(service, name, value).map_err(saving);
+    }
+    #[allow(unreachable_code)]
     if let Some((user, secret)) = read(service) {
         // as keyring does, even when it is the same name
         write(&format!("{user}@{service}"), &user, &secret).map_err(saving)?;
@@ -132,7 +142,8 @@ pub fn get_in(service: &str, name: &str) -> String {
 }
 
 fn saving(error: String) -> String {
-    format!("Couldn’t save the key in Windows Credential Manager: {error}")
+    let store = if cfg!(target_os = "macos") { "the macOS Keychain" } else { "Windows Credential Manager" };
+    format!("Couldn’t save the key in {store}: {error}")
 }
 
 /// Removes the key saved under ``name``, under Juno and under Alfred (keyring's delete_password, quietly).
@@ -141,6 +152,14 @@ pub fn delete(name: &str) {
 }
 
 pub fn delete_in(services: &[&str], name: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        for &service in services {
+            keychain::delete(service, name);
+        }
+        return;
+    }
+    #[allow(unreachable_code)]
     for &service in services {
         let compound = format!("{name}@{service}");
         for target in [service, compound.as_str()] {
@@ -148,5 +167,25 @@ pub fn delete_in(services: &[&str], name: &str) {
                 remove(target);
             }
         }
+    }
+}
+
+/// The macOS Keychain through the Security framework, so a key never shows up in another program's view of the
+/// command line. The item is the one Python's keyring keeps: service 'Juno', account '<name>'.
+#[cfg(target_os = "macos")]
+mod keychain {
+    use security_framework::passwords::{delete_generic_password, get_generic_password, set_generic_password};
+
+    pub fn get(service: &str, name: &str) -> Option<String> {
+        let bytes = get_generic_password(service, name).ok()?;
+        Some(String::from_utf8_lossy(&bytes).trim_end_matches('\n').to_string())
+    }
+
+    pub fn set(service: &str, name: &str, secret: &str) -> Result<(), String> {
+        set_generic_password(service, name, secret.as_bytes()).map_err(|e| e.to_string())
+    }
+
+    pub fn delete(service: &str, name: &str) {
+        let _ = delete_generic_password(service, name);
     }
 }
