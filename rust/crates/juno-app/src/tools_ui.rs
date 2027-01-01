@@ -1,14 +1,13 @@
 //! Settings → AI tools, and the chat-model accounts (show_other_tools, connect_tool, show_accounts and account_action
 //! in juno/ui.py).
 //!
-//! AI tools: one row per tool found on this PC, connected or removed on a thread (the CLIs take seconds, and connecting
-//! starts the server once to check it), the entry for any other tool, the tools that asked (Allowed / Remove) and the
-//! latest requests from the data folder. Accounts: the Claude and ChatGPT plans (their CLIs are asked on a thread) and
-//! the API keys, which go to Windows Credential Manager (juno_core::keys) and are never shown again.
+//! AI tools: one row per tool found on this PC, connected or removed on a thread. Accounts: Claude and ChatGPT plans
+//! (their CLIs are asked on a thread) and API keys stored in Windows Credential Manager.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use juno_core::connect::{self, TOOLS};
 use juno_core::runtime::Runtime;
@@ -20,9 +19,10 @@ use crate::{AccountRow, ClientRow, Panel, Prefs, ToolRow};
 
 const CALLS_SHOWN: usize = 6;
 const CALLS_MAX: usize = 50;
-/// The plans (Ask Juno page) and the API keys (Advanced): kind, title, what it is, its first action.
-const PLANS: [(&str, &str, &str, &str); 2] =
-    [("claude_code", "Claude", "Your Pro or Max plan", "Sign in…"), ("codex", "ChatGPT", "Your Plus or Pro plan", "Sign in…")];
+const PLANS: [(&str, &str, &str, &str); 2] = [
+    ("claude_code", "Claude", "Your Pro or Max plan", "Sign in…"),
+    ("codex", "ChatGPT", "Your Plus or Pro plan", "Sign in…"),
+];
 const API_KEYS: [(&str, &str, &str, &str); 3] = [
     ("anthropic", "Claude API", "Pay as you go with an API key", "Add key…"),
     ("openai", "OpenAI API", "Pay as you go with an API key", "Add key…"),
@@ -31,14 +31,15 @@ const API_KEYS: [(&str, &str, &str, &str); 3] = [
 
 #[derive(Default)]
 struct State {
-    /// tools being connected or removed
     busy: HashSet<String>,
-    /// what each tool found says (asking takes a moment: filled on a thread)
+    /// Plans whose sign-in console was launched: switch button from "Sign in…" to "Re-check".
+    sign_in_launched: HashSet<String>,
+    refresh_gen: u64,
     tools: Vec<(String, String, String)>,
+    calls: Vec<String>,
     calls_limit: usize,
-    /// each account's (state, detail), from its provider
+    clients: Vec<(String, bool)>,
     accounts: HashMap<String, (String, String)>,
-    /// the account whose key is being typed
     key_kind: String,
 }
 
@@ -68,6 +69,11 @@ pub fn install(ui: &Panel) {
                 if let Err(error) = mcp::set_allowed(&home, &name, on) {
                     notice(&ui, &format!("Couldn’t save that: {error}"), true);
                 }
+                STATE.with_borrow_mut(|s| {
+                    if let Some(row) = s.clients.iter_mut().find(|(n, _)| n == name.as_str()) {
+                        row.1 = on;
+                    }
+                });
                 fill(&ui);
             }
         }
@@ -86,11 +92,16 @@ pub fn install(ui: &Panel) {
             if let Some(ui) = weak.upgrade() {
                 if key == "compatible_base_url" {
                     let value = value.trim().to_string();
-                    let before = juno_core::settings::stored(&crate::settings_ui::home()).get(key.as_str()).and_then(Value::as_str).unwrap_or("").to_string();
+                    let home = crate::settings_ui::home();
+                    let before = juno_core::settings::stored(&home)
+                        .get(key.as_str())
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
                     if value != before {
                         let mut changes = Map::new();
                         changes.insert(key.to_string(), json!(value));
-                        match juno_core::settings::save_changes(&crate::settings_ui::home(), &changes) {
+                        match juno_core::settings::save_changes(&home, &changes) {
                             Ok(()) => notice(&ui, if value.is_empty() { "Server address removed" } else { "Server address saved" }, false),
                             Err(error) => notice(&ui, &format!("Couldn’t save settings: {error}"), true),
                         }
@@ -102,9 +113,15 @@ pub fn install(ui: &Panel) {
     });
 }
 
-/// Settings opened: ask the tools and the accounts again (on threads), and fill what is known now.
+/// Settings opened: ask the tools, recent calls, clients, and accounts off the UI thread with a generation guard.
 pub fn refresh(ui: &Panel) {
+    let gen = STATE.with_borrow_mut(|s| {
+        s.refresh_gen += 1;
+        s.refresh_gen
+    });
+    let home = crate::settings_ui::home();
     let weak = ui.as_weak();
+    let home_tools = home.clone();
     let _ = std::thread::Builder::new().name("ai tools".into()).spawn(move || {
         let tools: Vec<(String, String, String)> = TOOLS
             .iter()
@@ -114,14 +131,32 @@ pub fn refresh(ui: &Panel) {
                 (t.id().to_string(), status.state.to_string(), status.detail)
             })
             .collect();
+        let clients: Vec<(String, bool)> = mcp::list_clients(&home_tools)
+            .into_iter()
+            .map(|(name, info)| (name, info.get("allowed").and_then(Value::as_bool) == Some(true)))
+            .collect();
+        let calls: Vec<String> = mcp::recent_calls(&home_tools, CALLS_MAX).iter().map(mcp::call_text).collect();
         let _ = weak.upgrade_in_event_loop(move |ui| {
-            STATE.with_borrow_mut(|s| s.tools = tools);
-            fill(&ui);
+            let fresh = STATE.with_borrow_mut(|s| {
+                if s.refresh_gen != gen {
+                    return false;
+                }
+                s.tools = tools;
+                s.clients = clients;
+                s.calls = calls;
+                true
+            });
+            if fresh {
+                fill(&ui);
+            }
         });
     });
-    let Some(runtime) = runtime() else { return };
+
+    let Some(runtime) = runtime() else {
+        fill(ui);
+        return;
+    };
     let weak = ui.as_weak();
-    let home = crate::settings_ui::home();
     let _ = std::thread::Builder::new().name("accounts".into()).spawn(move || {
         let settings = Settings::load(&home);
         let accounts: HashMap<String, (String, String)> = PLANS
@@ -133,19 +168,42 @@ pub fn refresh(ui: &Panel) {
             })
             .collect();
         let _ = weak.upgrade_in_event_loop(move |ui| {
-            STATE.with_borrow_mut(|s| s.accounts = accounts);
-            fill(&ui);
+            let fresh = STATE.with_borrow_mut(|s| {
+                if s.refresh_gen != gen {
+                    return false;
+                }
+                for (kind, (state, _)) in &accounts {
+                    if state == "ready" {
+                        s.sign_in_launched.remove(kind);
+                    }
+                }
+                s.accounts = accounts;
+                true
+            });
+            if fresh {
+                fill(&ui);
+            }
         });
     });
     fill(ui);
 }
 
-/// Fills the AI tools page and the account rows from what is known.
+/// Fills the AI tools page and the account rows from cached state (no blocking I/O on the UI thread).
 pub fn fill(ui: &Panel) {
     let home = crate::settings_ui::home();
     let prefs = ui.global::<Prefs>();
-    let (busy, tools, limit, accounts, key_kind) =
-        STATE.with_borrow(|s| (s.busy.clone(), s.tools.clone(), s.calls_limit, s.accounts.clone(), s.key_kind.clone()));
+    let (busy, launched, tools, clients, calls, limit, accounts, key_kind) = STATE.with_borrow(|s| {
+        (
+            s.busy.clone(),
+            s.sign_in_launched.clone(),
+            s.tools.clone(),
+            s.clients.clone(),
+            s.calls.clone(),
+            s.calls_limit,
+            s.accounts.clone(),
+            s.key_kind.clone(),
+        )
+    });
 
     let rows: Vec<ToolRow> = tools
         .iter()
@@ -168,20 +226,27 @@ pub fn fill(ui: &Panel) {
         .collect();
     prefs.set_tools(ModelRc::new(VecModel::from(rows)));
     prefs.set_tool_command(connect::command_line().into());
-    let clients: Vec<ClientRow> = mcp::list_clients(&home)
+
+    let client_rows: Vec<ClientRow> = clients
         .into_iter()
-        .map(|(name, info)| ClientRow { name: name.into(), allowed: info.get("allowed").and_then(Value::as_bool) == Some(true) })
+        .map(|(name, allowed)| ClientRow { name: name.into(), allowed })
         .collect();
-    prefs.set_clients(ModelRc::new(VecModel::from(clients)));
-    let lines: Vec<String> = mcp::recent_calls(&home, CALLS_MAX).iter().map(mcp::call_text).collect();
-    prefs.set_calls(if lines.is_empty() { "No requests yet.".into() } else { lines.iter().take(limit).cloned().collect::<Vec<_>>().join("\n").into() });
+    prefs.set_clients(ModelRc::new(VecModel::from(client_rows)));
+
+    prefs.set_calls(
+        if calls.is_empty() {
+            "No requests yet.".into()
+        } else {
+            calls.iter().take(limit).cloned().collect::<Vec<_>>().join("\n").into()
+        },
+    );
     prefs.set_calls_more(
-        if lines.len() <= CALLS_SHOWN {
+        if calls.len() <= CALLS_SHOWN {
             String::new()
         } else if limit > CALLS_SHOWN {
             "Show fewer".into()
         } else {
-            format!("Show more ({})", lines.len() - CALLS_SHOWN)
+            format!("Show more ({})", calls.len() - CALLS_SHOWN)
         }
         .into(),
     );
@@ -199,15 +264,21 @@ pub fn fill(ui: &Panel) {
         match kind {
             "claude_code" | "codex" => {
                 caption = match state.as_str() {
+                    "ready" if !detail.is_empty() => detail.clone(),
                     "ready" => "Signed in".into(),
+                    "signed_out" if !detail.is_empty() => detail.clone(),
                     "signed_out" => "Not signed in".into(),
                     "missing" => "Its command-line tool is not installed".into(),
                     _ => caption,
                 };
-                button = match state.as_str() {
-                    "ready" => "Re-check",
-                    "missing" => "How to install",
-                    _ => "Sign in…",
+                button = if launched.contains(kind) {
+                    "Re-check"
+                } else {
+                    match state.as_str() {
+                        "ready" => "Re-check",
+                        "missing" => "How to install",
+                        _ => "Sign in…",
+                    }
                 }
                 .into();
             }
@@ -255,9 +326,17 @@ pub fn action(ui: &Panel, verb: &str, key: &str) -> bool {
         },
         "client-remove" => {
             let home = crate::settings_ui::home();
-            if let Some((name, _)) = key.parse::<usize>().ok().and_then(|i| mcp::list_clients(&home).into_iter().nth(i)) {
+            let target = key
+                .parse::<usize>()
+                .ok()
+                .and_then(|i| STATE.with_borrow(|s| s.clients.get(i).map(|(n, _)| n.clone())))
+                .or_else(|| (!key.is_empty()).then(|| key.to_string()));
+            if let Some(name) = target {
                 match mcp::remove_client(&home, &name) {
-                    Ok(()) => notice(ui, &format!("Forgot {name}: it is asked again next time"), false),
+                    Ok(()) => {
+                        STATE.with_borrow_mut(|s| s.clients.retain(|(n, _)| n != &name));
+                        notice(ui, &format!("Forgot {name}: it is asked again next time"), false);
+                    }
                     Err(error) => notice(ui, &format!("Couldn’t save that: {error}"), true),
                 }
             }
@@ -306,27 +385,41 @@ fn connect_tool(ui: &Panel, id: &str) {
 }
 
 fn account_action(ui: &Panel, kind: &str) {
-    let state = STATE.with_borrow(|s| s.accounts.get(kind).map(|a| a.0.clone()).unwrap_or_default());
+    let (state, was_launched) = STATE.with_borrow(|s| {
+        (
+            s.accounts.get(kind).map(|a| a.0.clone()).unwrap_or_default(),
+            s.sign_in_launched.contains(kind),
+        )
+    });
     match kind {
-        "claude_code" | "codex" => match state.as_str() {
-            "missing" => notice(
-                ui,
-                if kind == "claude_code" {
-                    "Claude Code wasn’t found. Install the Claude desktop app, or run: npm i -g @anthropic-ai/claude-code"
-                } else {
-                    "Codex wasn’t found. Install the Codex app, or run: npm i -g @openai/codex"
-                },
-                true,
-            ),
-            "ready" => {
+        "claude_code" | "codex" => {
+            if was_launched || state == "ready" {
                 notice(ui, "Checking…", false);
                 refresh(ui);
+                return;
             }
-            _ => match sign_in(kind) {
-                Ok(()) => notice(ui, "Finish signing in in the window that opened, then press Re-check", false),
-                Err(error) => notice(ui, &error, true),
-            },
-        },
+            match state.as_str() {
+                "missing" => notice(
+                    ui,
+                    if kind == "claude_code" {
+                        "Claude Code wasn’t found. Install the Claude desktop app, or run: npm i -g @anthropic-ai/claude-code"
+                    } else {
+                        "Codex wasn’t found. Install the Codex app, or run: npm i -g @openai/codex"
+                    },
+                    true,
+                ),
+                _ => match sign_in(kind) {
+                    Ok(()) => {
+                        STATE.with_borrow_mut(|s| {
+                            s.sign_in_launched.insert(kind.to_string());
+                        });
+                        notice(ui, "Finish signing in in the window that opened, then press Re-check", false);
+                        fill(ui);
+                    }
+                    Err(error) => notice(ui, &error, true),
+                },
+            }
+        }
         _ => {
             let has = keys::has(kind);
             if has && (kind == "compatible" || state == "ready") {
@@ -368,33 +461,61 @@ fn save_key(ui: &Panel, kind: &str, value: &str) {
     });
 }
 
-/// Opens a console running the CLI's own sign-in; the user finishes it there.
+/// Opens a clean console running the CLI's own sign-in directly (CREATE_NEW_CONSOLE, no nested cmd /c start).
 fn sign_in(kind: &str) -> Result<(), String> {
-    let (exe, args): (Option<std::path::PathBuf>, &[&str]) =
-        if kind == "claude_code" { (providers::find_claude(), &["auth", "login"]) } else { (providers::find_codex(), &["login"]) };
+    let (exe, args): (Option<std::path::PathBuf>, &[&str]) = if kind == "claude_code" {
+        (providers::find_claude(), &["auth", "login"])
+    } else {
+        (providers::find_codex(), &["login"])
+    };
     let exe = exe.ok_or("Its command-line tool is not installed")?;
     let folder = crate::settings_ui::home().join("cli-runs");
     let _ = std::fs::create_dir_all(&folder);
-    let mut command = std::process::Command::new("cmd");
-    command.args(["/c", "start", "Sign in for Juno", "/wait", "cmd", "/k"]).arg(&exe).args(args).current_dir(&folder);
+    let is_script = exe
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
+    let mut command = if is_script {
+        let mut c = std::process::Command::new("cmd.exe");
+        c.arg("/k").arg(&exe).args(args);
+        c
+    } else {
+        let mut c = std::process::Command::new(&exe);
+        c.args(args);
+        c
+    };
+    command.current_dir(&folder);
     if kind == "claude_code" {
-        command.env_remove("ANTHROPIC_API_KEY").env_remove("ANTHROPIC_AUTH_TOKEN"); // the plan, not a key
+        command.env_remove("ANTHROPIC_API_KEY").env_remove("ANTHROPIC_AUTH_TOKEN");
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0000_0010); // CREATE_NEW_CONSOLE
     }
     command.spawn().map(|_| ()).map_err(|e| format!("Couldn’t open the sign-in window: {e}"))
 }
 
-/// Puts ``text`` on the clipboard.
-fn copy_text(text: &str) -> Result<(), String> {
+/// Puts ``text`` on the clipboard safely (retries OpenClipboard, checks GlobalLock for NULL).
+pub fn copy_text(text: &str) -> Result<(), String> {
     #[cfg(windows)]
     {
-        use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
         use windows_sys::Win32::Foundation::GlobalFree;
+        use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
         use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
         const CF_UNICODETEXT: u32 = 13;
         let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
-        // SAFETY: the memory is sized for the text; once SetClipboardData takes it, the clipboard owns it.
         unsafe {
-            if OpenClipboard(std::ptr::null_mut()) == 0 {
+            let mut opened = false;
+            for attempt in 0..6 {
+                if OpenClipboard(std::ptr::null_mut()) != 0 {
+                    opened = true;
+                    break;
+                }
+                if attempt < 5 {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+            if !opened {
                 return Err("the clipboard is busy".into());
             }
             EmptyClipboard();
@@ -404,6 +525,11 @@ fn copy_text(text: &str) -> Result<(), String> {
                 return Err("out of memory".into());
             }
             let target = GlobalLock(memory) as *mut u16;
+            if target.is_null() {
+                GlobalFree(memory);
+                CloseClipboard();
+                return Err("could not lock clipboard memory".into());
+            }
             std::ptr::copy_nonoverlapping(wide.as_ptr(), target, wide.len());
             GlobalUnlock(memory);
             if SetClipboardData(CF_UNICODETEXT, memory as _).is_null() {

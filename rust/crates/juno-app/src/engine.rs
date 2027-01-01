@@ -27,9 +27,13 @@ fn told(key: &str) -> bool {
 }
 
 fn remember(key: &str) {
+    let target = file();
+    if let Some(parent) = target.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
     let mut state = json!({"notified": told("notified"), "closed": told("closed")});
     state[key] = json!(true);
-    let _ = std::fs::write(file(), state.to_string());
+    let _ = std::fs::write(target, state.to_string());
 }
 
 /// Shows that the engine is blocked, or (None) runs again. The notification to give, the first time.
@@ -88,8 +92,12 @@ pub fn action(ui: &Panel, what: &str) {
             #[cfg(windows)]
             let _ = std::process::Command::new("explorer.exe").arg("windowsdefender://smartapp/").spawn();
         }
-        "help" => crate::updates::open_url(HELP),
-        "scan" => crate::updates::open_url(SCAN),
+        "help" => {
+            let _ = juno_core::opener::open_url(HELP);
+        }
+        "scan" => {
+            let _ = juno_core::opener::open_url(SCAN);
+        }
         "retry" => {
             let Some(runtime) = settings_ui::runtime().filter(|_| !prefs.get_engine_busy()) else { return };
             prefs.set_engine_busy(true);

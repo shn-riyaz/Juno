@@ -1,9 +1,9 @@
 @echo off
 rem Build dist\Juno (Juno.exe and its _internal folder) and Juno-<version>-win64.zip, outside the repository.
-rem Output folder: %JUNO_BUILD_DIR%, by default %USERPROFILE%\AlfredDigUpBench\exe_build (venv, build, dist, zip).
+rem Output folder: %JUNO_BUILD_DIR%, by default %USERPROFILE%\JunoBuild\exe_build (venv, build, dist, zip).
 setlocal
 for %%I in ("%~dp0..") do set "REPO=%%~fI"
-if not defined JUNO_BUILD_DIR set "JUNO_BUILD_DIR=%USERPROFILE%\AlfredDigUpBench\exe_build"
+if not defined JUNO_BUILD_DIR set "JUNO_BUILD_DIR=%USERPROFILE%\JunoBuild\exe_build"
 set "OUT=%JUNO_BUILD_DIR%"
 set "PY=%OUT%\venv\Scripts\python.exe"
 if not exist "%OUT%" mkdir "%OUT%" || exit /b 1

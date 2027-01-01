@@ -19,7 +19,7 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use regex::Regex;
-use rusqlite::{params, Connection, ErrorCode, OptionalExtension};
+use rusqlite::{params, Connection, ErrorCode, OptionalExtension, TransactionBehavior};
 use ruff_python_ast::{self as ast, Expr, InterpolatedStringElement, Stmt};
 use ruff_text_size::{Ranged, TextSize};
 use serde_json::{json, Value};
@@ -40,7 +40,7 @@ const SKIP_PARTS: &[&str] = &[
     ".pytest_cache", "bower_components", "vendor", ".next", ".nuxt",
 ];
 pub const MAX_FILE_BYTES: u64 = 2 * (1 << 20);
-const MAX_FUNCTION_LINES: usize = 80;
+pub(crate) const MAX_FUNCTION_LINES: usize = 80;
 const WINDOW: usize = 60;
 const STEP: usize = 50;
 const EMBED_BATCH: usize = 32;
@@ -53,6 +53,7 @@ CREATE INDEX IF NOT EXISTS files_root ON files(root);
 CREATE TABLE IF NOT EXISTS chunks(id INTEGER PRIMARY KEY, path TEXT, start INTEGER, end INTEGER, symbol TEXT, kind TEXT,
                                   text TEXT, def_line INTEGER, calls TEXT);
 CREATE INDEX IF NOT EXISTS chunks_path ON chunks(path);
+CREATE INDEX IF NOT EXISTS chunks_symbol ON chunks(symbol);
 CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(text, names, tokenize='unicode61 remove_diacritics 2');
 CREATE TABLE IF NOT EXISTS vectors(id INTEGER PRIMARY KEY, vector BLOB);
 ";
@@ -76,7 +77,7 @@ fn py_rstrip(text: &str) -> &str {
 }
 
 /// '\n'.join(lines[a:b]) with Python's slice rules (1-based a..=b, clamped, empty when b < a).
-fn join(lines: &[&str], first: usize, last: usize) -> String {
+pub(crate) fn join(lines: &[&str], first: usize, last: usize) -> String {
     let a = first.saturating_sub(1).min(lines.len());
     let b = last.min(lines.len());
     if b <= a {
@@ -146,7 +147,7 @@ pub struct Chunk {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn windows(lines: &[&str], first: usize, last: usize, symbol: &str, kind: &'static str, header: Option<&str>, def_line: usize) -> Vec<Chunk> {
+pub(crate) fn windows(lines: &[&str], first: usize, last: usize, symbol: &str, kind: &'static str, header: Option<&str>, def_line: usize) -> Vec<Chunk> {
     let mut out = vec![];
     let mut start = first;
     while start <= last {
@@ -179,7 +180,7 @@ pub fn chunks_of(path: &str, source: &str) -> Vec<Chunk> {
     if lower.ends_with(".py") || lower.ends_with(".pyw") {
         python_chunks(source)
     } else {
-        window_chunks(source)
+        crate::code_syntax::chunks(path, source) // windows of lines for a language it doesn't know
     }
 }
 
@@ -208,6 +209,21 @@ impl Lines {
 
     fn line(&self, at: TextSize) -> usize {
         self.0.partition_point(|&s| s <= at.to_u32())
+    }
+
+    /// Split `source` along the exact same (\n, \r\n, \r) boundaries as `line()`, so `\x0c` / `\x0b` never desync.
+    fn split<'a>(&self, source: &'a str) -> Vec<&'a str> {
+        let n = self.0.len();
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let start = self.0[i] as usize;
+            let end = if i + 1 < n { self.0[i + 1] as usize } else { source.len() };
+            out.push(source[start..end].trim_end_matches(['\r', '\n']));
+        }
+        if out.last() == Some(&"") && source.ends_with(['\n', '\r']) {
+            out.pop();
+        }
+        out
     }
 }
 
@@ -566,7 +582,7 @@ impl PythonChunker<'_> {
                         Some(m) => self.start_of(m).map(|(f, _)| f).unwrap_or(first) as i64 - 1,
                         None => last as i64,
                     };
-                    let head_end = head.min((first + MAX_FUNCTION_LINES - 1) as i64).max(0) as usize;
+                    let head_end = head.min((first + MAX_FUNCTION_LINES - 1) as i64).max(first as i64) as usize;
                     let mut text = py_rstrip(&join(&self.lines, first, head_end)).to_string();
                     if !members.is_empty() {
                         let names: Vec<String> = members
@@ -619,10 +635,18 @@ pub fn python_chunks(source: &str) -> Vec<Chunk> {
     if bad_future(&module.body) {
         return window_chunks(source);
     }
-    let mut chunker = PythonChunker { lines: split_lines(source), at: Lines::new(source), out: vec![], covered: vec![] };
+    let at = Lines::new(source);
+    let lines = at.split(source);
+    let mut chunker = PythonChunker { lines, at, out: vec![], covered: vec![] };
     chunker.visit(&module.body, "");
     let PythonChunker { lines, mut out, covered, .. } = chunker;
-    // Top-level code outside every def and class (docstring, imports, constants, script code): windows.
+    leftover(&lines, covered, &mut out);
+    out.sort_by_key(|c| (c.start, c.end));
+    out
+}
+
+/// Adds top-level code outside every def and class (docstring, imports, constants, script code) as windows.
+pub(crate) fn leftover(lines: &[&str], covered: Vec<(usize, usize)>, out: &mut Vec<Chunk>) {
     let n = lines.len();
     let mut taken = vec![false; n + 2];
     for (first, last) in covered {
@@ -641,7 +665,7 @@ pub fn python_chunks(source: &str) -> Vec<Chunk> {
         while j < n && !taken[j + 1] {
             j += 1;
         }
-        for mut chunk in windows(&lines, i, j, "", "block", None, 0) {
+        for mut chunk in windows(lines, i, j, "", "block", None, 0) {
             if chunk.start == first_text {
                 chunk.kind = "module";
             }
@@ -649,8 +673,6 @@ pub fn python_chunks(source: &str) -> Vec<Chunk> {
         }
         i = j + 1;
     }
-    out.sort_by_key(|c| (c.start, c.end));
-    out
 }
 
 // ------------------------------------------------------------------ the index file
@@ -680,7 +702,8 @@ pub struct CodeFile {
 
 impl CodeFile {
     fn sig(&self) -> String {
-        format!("{}:{}", self.size, self.mtime_ns)
+        let plain = format!("{}:{}", self.size, self.mtime_ns);
+        if crate::code_syntax::supported(&self.path) { format!("{plain}|{}", crate::code_syntax::VERSION) } else { plain }
     }
 }
 
@@ -717,6 +740,7 @@ impl CodeIndexWriter {
         let con = Connection::open(db)?;
         con.busy_timeout(Duration::from_secs(10))?;
         con.pragma_update(None, "journal_mode", "WAL")?; // the MCP server can read while the indexer writes
+        con.pragma_update(None, "synchronous", "NORMAL")?;
         con.execute_batch(DDL)?;
         let schema: Option<String> = con.query_row("SELECT value FROM meta WHERE key='schema'", [], |r| r.get(0)).optional()?;
         if schema.as_deref().is_some_and(|s| s != SCHEMA) {
@@ -725,6 +749,14 @@ impl CodeIndexWriter {
         }
         con.execute("INSERT OR REPLACE INTO meta VALUES(?1,?2)", params!["schema", SCHEMA])?;
         Ok(con)
+    }
+
+    /// The vectors a file's chunks have, by what they were made from: a chunk that comes back unchanged keeps its own.
+    fn vectors_by_text(&self, path: &str) -> rusqlite::Result<HashMap<(String, String), Vec<u8>>> {
+        self.con
+            .prepare_cached("SELECT c.symbol, c.text, v.vector FROM chunks c JOIN vectors v ON v.id = c.id WHERE c.path = ?1")?
+            .query_map([path], |r| Ok(((r.get::<_, Option<String>>(0)?.unwrap_or_default(), r.get::<_, Option<String>>(1)?.unwrap_or_default()), r.get(2)?)))?
+            .collect()
     }
 
     fn drop_file(&self, path: &str) -> rusqlite::Result<()> {
@@ -757,7 +789,7 @@ impl CodeIndexWriter {
         }
         let removed: Vec<&String> = known.keys().filter(|p| !names.contains(p.as_str())).collect();
         let changed: Vec<&CodeFile> = present.into_iter().filter(|f| known.get(&f.path) != Some(&f.sig())).collect();
-        self.con.execute_batch("BEGIN").map_err(err)?;
+        self.con.execute_batch("BEGIN IMMEDIATE").map_err(err)?;
         let result = (|| -> rusqlite::Result<usize> {
             for path in &removed {
                 self.drop_file(path)?;
@@ -767,8 +799,12 @@ impl CodeIndexWriter {
                 if stopping() {
                     break;
                 }
+                let source = match read_source(&file.path) {
+                    Ok(s) => s,
+                    Err(_) => continue, // keep previous chunks on transient read failure
+                };
+                let mut kept = self.vectors_by_text(&file.path)?;
                 self.drop_file(&file.path)?;
-                let Ok(source) = read_source(&file.path) else { continue };
                 for chunk in source.as_deref().map(|s| chunks_of(&file.path, s)).unwrap_or_default() {
                     self.con
                         .prepare_cached("INSERT INTO chunks(path, start, end, symbol, kind, text, def_line, calls) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)")?
@@ -783,6 +819,9 @@ impl CodeIndexWriter {
                             calls_json(&chunk)
                         ])?;
                     let id = self.con.last_insert_rowid();
+                    if let Some(vector) = kept.remove(&(chunk.symbol.clone(), chunk.text.clone())) {
+                        self.con.prepare_cached("INSERT INTO vectors(id, vector) VALUES(?1,?2)")?.execute(params![id, vector])?;
+                    }
                     self.con.prepare_cached("INSERT INTO fts(rowid, text, names) VALUES(?1,?2,?3)")?.execute(params![
                         id,
                         format!("{}\n{}", chunk.text, code_words(&chunk.text)),
@@ -792,7 +831,7 @@ impl CodeIndexWriter {
                 self.con.prepare_cached("INSERT OR REPLACE INTO files VALUES(?1,?2,?3)")?.execute(params![file.path, root, file.sig()])?;
                 done += 1;
                 if done % COMMIT_EVERY == 0 {
-                    self.con.execute_batch("COMMIT; BEGIN")?;
+                    self.con.execute_batch("COMMIT; BEGIN IMMEDIATE")?;
                 }
             }
             Ok(done)
@@ -811,15 +850,28 @@ impl CodeIndexWriter {
 
     /// Drops every file whose root is not in ``roots`` (a folder was untracked). Returns how many.
     pub fn keep_roots(&mut self, roots: &[String]) -> Result<usize, String> {
+        let sep = if cfg!(windows) { '\\' } else { '/' };
+        let norm = |s: &str| crate::paths::normcase(s).trim_end_matches(sep).to_string();
+        let kept: HashSet<String> = roots.iter().map(|r| norm(r)).collect();
         let rows: Vec<(String, String)> = self
             .con
             .prepare("SELECT path, root FROM files")
             .and_then(|mut s| s.query_map([], |r| Ok((r.get(0)?, r.get::<_, Option<String>>(1)?.unwrap_or_default())))?.collect())
             .map_err(err)?;
-        let gone: Vec<String> = rows.into_iter().filter(|(_, root)| !roots.contains(root)).map(|(p, _)| p).collect();
-        let tx = self.con.unchecked_transaction().map_err(err)?;
+        let gone: Vec<String> = rows.into_iter().filter(|(_, root)| !kept.contains(&norm(root))).map(|(p, _)| p).collect();
+        if gone.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.con.transaction_with_behavior(TransactionBehavior::Immediate).map_err(err)?;
         for path in &gone {
-            self.drop_file(path).map_err(err)?;
+            let ids: Vec<i64> = tx.prepare_cached("SELECT id FROM chunks WHERE path=?1").and_then(|mut s| s.query_map([path], |r| r.get(0))?.collect()).map_err(err)?;
+            for batch in ids.chunks(500) {
+                let list = serde_json::to_string(batch).unwrap_or_default();
+                tx.execute("DELETE FROM fts WHERE rowid IN (SELECT value FROM json_each(?1))", [&list]).map_err(err)?;
+                tx.execute("DELETE FROM vectors WHERE id IN (SELECT value FROM json_each(?1))", [&list]).map_err(err)?;
+            }
+            tx.execute("DELETE FROM chunks WHERE path=?1", [path]).map_err(err)?;
+            tx.execute("DELETE FROM files WHERE path=?1", [path]).map_err(err)?;
         }
         tx.commit().map_err(err)?;
         Ok(gone.len())
@@ -829,60 +881,80 @@ impl CodeIndexWriter {
         self.con.query_row("SELECT COUNT(*) FROM files", [], |r| r.get::<_, i64>(0)).unwrap_or(0) as usize
     }
 
-    /// Vectors for chunks that have none (all of them again after a model change). Returns how many were embedded.
+    /// Vectors for chunks that have none (all of them again after a model change). Paginated in batches of 500.
+    /// Returns how many were embedded.
+    /// The chunks still without a vector. Functions of five lines or fewer in the tree-sitter languages don't get one:
+    /// there are very many of them, and their name and words find them.
+    const WANTS_VECTOR: &str = "NOT (c.kind = 'function' AND c.\"end\" - c.start < 5 AND c.path NOT LIKE '%.py' AND c.path NOT LIKE '%.pyw')";
+
     pub fn embed_missing(&mut self, embedder: &Embedder, stopping: &dyn Fn() -> bool, progress: &mut dyn FnMut(usize, usize)) -> Result<usize, String> {
         let stored: Option<String> =
             self.con.query_row("SELECT value FROM meta WHERE key='vector_signature'", [], |r| r.get(0)).optional().map_err(err)?;
-        let tx = self.con.unchecked_transaction().map_err(err)?;
+        let tx = self.con.transaction_with_behavior(TransactionBehavior::Immediate).map_err(err)?;
         if stored.as_deref().is_some_and(|s| s != SIGNATURE) {
             tx.execute("DELETE FROM vectors", []).map_err(err)?;
         }
         tx.execute("INSERT OR REPLACE INTO meta VALUES(?1,?2)", params!["vector_signature", SIGNATURE]).map_err(err)?;
         tx.commit().map_err(err)?;
-        let todo: Vec<(i64, String, String, String)> = self
+        let total: usize = self
             .con
-            .prepare("SELECT id, path, symbol, text FROM chunks WHERE id NOT IN (SELECT id FROM vectors) ORDER BY id")
-            .and_then(|mut s| {
-                s.query_map([], |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                        r.get::<_, Option<String>>(3)?.unwrap_or_default(),
-                    ))
-                })?
-                .collect()
-            })
-            .map_err(err)?;
-        if todo.is_empty() {
+            .query_row(&format!("SELECT COUNT(*) FROM chunks c WHERE c.id NOT IN (SELECT id FROM vectors) AND {}", Self::WANTS_VECTOR), [], |r| r.get::<_, i64>(0))
+            .map_err(err)? as usize;
+        if total == 0 {
             return Ok(0);
         }
-        let role = embedder.runtime.role_for_job(todo.len());
+        let role = embedder.runtime.role_for_job(total);
         let planned = if role == "search" { embedder.runtime.small_job().1 } else { embedder.batch };
         let batch = EMBED_BATCH.min(if planned == 0 { EMBED_BATCH } else { planned }).max(1);
         let mut done = 0;
-        for part in todo.chunks(batch) {
-            if stopping() {
-                break;
-            }
-            let texts: Vec<String> = part.iter().map(|(_, _, _, t)| t.clone()).collect();
-            let titles: Vec<String> = part
-                .iter()
-                .map(|(_, p, s, _)| {
-                    let name = Path::new(p).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    py_strip(&format!("{name} {s}")).to_string()
+        let mut last_id = -1i64;
+        const PAGE: usize = 500;
+        while !stopping() {
+            let page: Vec<(i64, String, String, String)> = self
+                .con
+                .prepare_cached(&format!(
+                    "SELECT c.id, c.path, c.symbol, c.text FROM chunks c \
+                     LEFT JOIN vectors v ON v.id = c.id \
+                     WHERE v.id IS NULL AND {} AND c.id > ?1 ORDER BY c.id LIMIT ?2",
+                    Self::WANTS_VECTOR
+                ))
+                .and_then(|mut s| {
+                    s.query_map(params![last_id, PAGE as i64], |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                            r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                        ))
+                    })?
+                    .collect()
                 })
-                .collect();
-            let vectors = embedder.embed_documents(role, &texts, &titles)?;
-            let tx = self.con.unchecked_transaction().map_err(err)?;
-            for ((id, _, _, _), vector) in part.iter().zip(&vectors) {
-                // as Python stores it: the unit vector cast to float32
-                let blob: Vec<u8> = vector.iter().flat_map(|x| (*x as f32).to_le_bytes()).collect();
-                tx.prepare_cached("INSERT OR REPLACE INTO vectors VALUES(?1,?2)").and_then(|mut s| s.execute(params![id, blob])).map_err(err)?;
+                .map_err(err)?;
+            let Some(end) = page.last() else { break };
+            last_id = end.0;
+            for part in page.chunks(batch) {
+                if stopping() {
+                    break;
+                }
+                let texts: Vec<String> = part.iter().map(|(_, _, _, t)| t.clone()).collect();
+                let titles: Vec<String> = part
+                    .iter()
+                    .map(|(_, p, s, _)| {
+                        let name = Path::new(p).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        py_strip(&format!("{name} {s}")).to_string()
+                    })
+                    .collect();
+                let vectors = embedder.embed_documents(role, &texts, &titles)?;
+                let tx = self.con.transaction_with_behavior(TransactionBehavior::Immediate).map_err(err)?;
+                for ((id, _, _, _), vector) in part.iter().zip(&vectors) {
+                    // as Python stores it: the unit vector cast to float32
+                    let blob: Vec<u8> = vector.iter().flat_map(|x| (*x as f32).to_le_bytes()).collect();
+                    tx.prepare_cached("INSERT OR REPLACE INTO vectors VALUES(?1,?2)").and_then(|mut s| s.execute(params![id, blob])).map_err(err)?;
+                }
+                tx.commit().map_err(err)?;
+                done += part.len();
+                progress(done, total);
             }
-            tx.commit().map_err(err)?;
-            done += part.len();
-            progress(done, todo.len());
         }
         Ok(done)
     }
@@ -967,5 +1039,37 @@ class Thing(Base):
         assert_eq!(code_words("IndexBusy x_y HTTPServer IndexBusy"), "index busy http server");
         assert_eq!(names_column(r"C:\code\code_search.py", "CodeIndex.update_root"), "CodeIndex.update_root code index update root code search py");
         assert_eq!(Lines::new("a\r\nb\rc\nd").line(TextSize::from(7)), 4);
+    }
+
+    /// An edit to one function leaves the others' vectors alone.
+    #[test]
+    fn unchanged_chunks_keep_their_vectors() {
+        let folder = std::env::temp_dir().join(format!("juno-keep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let (file, db) = (folder.join("a.rs"), folder.join("code.sqlite"));
+        let body = |n: u32| format!("fn one() -> u32 {{\n    let a = {n};\n    let b = 2;\n    let c = 3;\n    a + b + c\n}}\n\nfn two() -> u32 {{\n    let a = 1;\n    let b = 2;\n    let c = 3;\n    a * b * c\n}}\n");
+        let mut writer = CodeIndexWriter::open(&db).unwrap();
+        let mut update = |text: String, mtime_ns: i64| {
+            std::fs::write(&file, &text).unwrap();
+            let code = CodeFile { path: file.to_string_lossy().into_owned(), size: text.len() as u64, mtime_ns };
+            writer.update_root("r", &[code], &|| false).unwrap();
+        };
+        update(body(1), 1);
+        let con = Connection::open(&db).unwrap();
+        con.execute("INSERT INTO vectors(id, vector) SELECT id, x'0000803f' FROM chunks", []).unwrap();
+        update(body(9), 2);
+        let with: Vec<String> = con
+            .prepare("SELECT c.symbol FROM chunks c JOIN vectors v ON v.id = c.id ORDER BY 1")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(with, ["two"]);
+        let orphans: i64 = con.query_row("SELECT count(*) FROM vectors WHERE id NOT IN (SELECT id FROM chunks)", [], |r| r.get(0)).unwrap();
+        assert_eq!(orphans, 0);
+        drop((con, writer));
+        let _ = std::fs::remove_dir_all(&folder);
     }
 }

@@ -4,6 +4,7 @@ The default app for the file type is looked up read-only (AssocQueryStringW; not
 registry). Apps that take a "start here" switch get it; every other app, and any failure, opens the file
 the plain way. ``command_for`` builds the command line as an argument list (no shell) and launches nothing.
 """
+import math
 import os
 import subprocess
 import sys
@@ -18,7 +19,7 @@ VIDEO = {'.mp4', '.mkv', '.mov', '.avi', '.webm', '.m4v', '.wmv', '.mpeg', '.mpg
 
 def _whole(value, minimum):
     """``value`` as an int when it is a plain number (not a bool) of at least ``minimum``, else None."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         return None
     return int(value) if value >= minimum else None
 

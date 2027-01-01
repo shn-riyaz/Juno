@@ -31,12 +31,12 @@ const ORDINALS: [[&str; 3]; 10] = [
 
 static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\w+").unwrap());
 static FTS_WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[^\W_]+").unwrap());
-static ORDINAL_NUMBER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d+(st|nd|rd|th)$").unwrap());
-static YMD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$").unwrap());
-static DMY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})$").unwrap());
-static THOUSANDS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d{1,3}(,\d{3})+$").unwrap());
+static ORDINAL_NUMBER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9]+(st|nd|rd|th)$").unwrap());
+static YMD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^([0-9]{4})[-/.]([0-9]{1,2})[-/.]([0-9]{1,2})$").unwrap());
+static DMY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^([0-9]{1,2})[-/.]([0-9]{1,2})[-/.]([0-9]{4})$").unwrap());
+static THOUSANDS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9]{1,3}(,[0-9]{3})+$").unwrap());
 static PIECES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d+|[^\W\d_]+").unwrap());
-static LONG_NUMBER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d{3,}$").unwrap());
+static LONG_NUMBER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9]{3,}$").unwrap());
 
 fn is_stopword(word: &str) -> bool {
     STOPWORDS.contains(&word)
@@ -146,9 +146,14 @@ fn form(parts: &[&str]) -> Form {
 /// document may read '2024-03-15', '15/3/2024', '15 March 2024' or 'Mar 15, 2024'.
 fn date_forms(chunk: &str) -> Vec<Form> {
     let dates: Vec<(i64, i64, i64)> = if let Some(m) = YMD.captures(chunk) {
-        vec![(m[1].parse().unwrap(), m[2].parse().unwrap(), m[3].parse().unwrap())]
+        let (Ok(y), Ok(mo), Ok(d)) = (m[1].parse::<i64>(), m[2].parse::<i64>(), m[3].parse::<i64>()) else {
+            return vec![];
+        };
+        vec![(y, mo, d)]
     } else if let Some(m) = DMY.captures(chunk) {
-        let (a, b, year): (i64, i64, i64) = (m[1].parse().unwrap(), m[2].parse().unwrap(), m[3].parse().unwrap());
+        let (Ok(a), Ok(b), Ok(year)) = (m[1].parse::<i64>(), m[2].parse::<i64>(), m[3].parse::<i64>()) else {
+            return vec![];
+        };
         vec![(year, b, a), (year, a, b)] // day first or month first: both are written
     } else {
         return vec![];
@@ -388,8 +393,22 @@ pub fn is_confident(profile: &QueryProfile, text: &str, kind: &str, similarity: 
 pub fn snippet(text: &str, tokens: &[String], width: usize) -> String {
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let chars: Vec<char> = flat.chars().collect();
-    let lowered: Vec<char> = casefold(&flat).chars().collect();
-    let hits: Vec<usize> = tokens.iter().filter_map(|t| find_chars(&lowered, t)).collect();
+    // Casefold character-by-character so multi-char folds (ß→ss, İ→i̇, ﬁ→fi, ﬃ→ffi) map back to exact original indices.
+    let mut lowered: Vec<char> = Vec::with_capacity(chars.len());
+    let mut map: Vec<usize> = Vec::with_capacity(chars.len());
+    let mut buf = [0u8; 4];
+    for (orig_idx, &ch) in chars.iter().enumerate() {
+        let encoded = ch.encode_utf8(&mut buf);
+        for lc in casefold(encoded).chars() {
+            lowered.push(lc);
+            map.push(orig_idx);
+        }
+    }
+    let hits: Vec<usize> = tokens
+        .iter()
+        .filter(|t| !t.is_empty())
+        .filter_map(|t| find_chars(&lowered, t).and_then(|pos| map.get(pos).copied()))
+        .collect();
     let Some(first) = hits.into_iter().min() else {
         let head: String = chars.iter().take(width).collect();
         return head + if chars.len() > width { "…" } else { "" };
@@ -476,5 +495,23 @@ mod tests {
         let piece = snippet(&text, &s(&["needle"]), 60);
         assert!(piece.starts_with('…') && piece.contains("needle"));
         assert_eq!(snippet("short text", &s(&["absent"]), 240), "short text");
+    }
+
+    #[test]
+    fn unicode_digits_do_not_panic_in_date_forms() {
+        assert!(date_forms("٢٠٢٤-٠٣-١٥").is_empty());
+        let _ = identifier_forms("٢٠٢٤-٠٣-١٥");
+        let _ = QueryProfile::new("٢٠٢٤-٠٣-١٥");
+    }
+
+    #[test]
+    fn snippets_map_multi_char_casefolds_accurately() {
+        let text = format!("{} Straße ﬁnance İstanbul target word here {}", "a ".repeat(60), "z ".repeat(40));
+        let piece = snippet(&text, &tokens("target"), 40);
+        assert!(piece.contains("target"), "expected 'target' in snippet: {piece}");
+        let fi = snippet(&text, &tokens("finance"), 40);
+        assert!(fi.contains("ﬁnance"), "expected 'ﬁnance' in snippet: {fi}");
+        let ss = snippet(&text, &tokens("strasse"), 40);
+        assert!(ss.contains("Straße"), "expected 'Straße' in snippet: {ss}");
     }
 }

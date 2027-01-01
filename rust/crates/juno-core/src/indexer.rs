@@ -26,19 +26,22 @@ use std::sync::{mpsc, LazyLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use regex::Regex;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::extract::{self, chunk_header, name_only, python_float, python_json, suffix, ExtractError, Passage};
 use crate::code_index::{self, CodeFile, CodeIndexWriter};
 use crate::embed::{Embedder, SIGNATURE};
+pub use crate::paths::looks_secret;
+use crate::paths::{is_online_only_cloud, is_reparse_link, normcase, ntfs_file_id, skip_dir};
 use crate::settings::Settings;
 
 pub const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY, root TEXT, mtime_ns INTEGER, size INTEGER, status TEXT, error TEXT,
                                  passages INTEGER, indexed_at REAL);
 CREATE INDEX IF NOT EXISTS files_root ON files(root);
+CREATE TABLE IF NOT EXISTS file_ids(path TEXT PRIMARY KEY, file_id BLOB);
 CREATE TABLE IF NOT EXISTS segments(id INTEGER PRIMARY KEY, path TEXT, ord INTEGER, kind TEXT, text TEXT, location TEXT);
 CREATE INDEX IF NOT EXISTS segments_path ON segments(path);
 CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(text, name, tokenize='unicode61 remove_diacritics 2');
@@ -58,6 +61,8 @@ const EMBED_PAGE: usize = 2000; // passages read from the database at a time whi
 /// Name passages of "only new files" folders' old files get no vector.
 const NOT_SKIPPED: &str = "s.path NOT IN (SELECT path FROM files WHERE status='skipped')";
 const OCR_VERSION: &str = "rapidocr-v1";
+/// Text read by Windows.Media.Ocr: read again once Juno's own (more accurate) models are there.
+const OCR_VERSION_WINDOWS: &str = "windows-ocr-v1";
 /// v2: llama.cpp picture vectors at 512 pixels.
 const PICTURE_VERSION: &str = "picture-v2:512";
 /// Python caches a PDF's OCR read with its tables, which the Rust reader does not read yet: Rust reads go under
@@ -129,6 +134,8 @@ struct Stat {
     size: i64,
     /// The later of modified and created, in epoch seconds (_file_time in Python).
     file_time: f64,
+    /// True for online-only cloud placeholders (OneDrive Files On-Demand): index by name only, never open.
+    online_only: bool,
 }
 
 fn now() -> f64 {
@@ -137,33 +144,20 @@ fn now() -> f64 {
 
 // ------------------------------------------------------------------ files on disk
 
-const SKIP_DIRS: &[&str] = &["node_modules", "__pycache__", "$recycle.bin", "system volume information", "appdata"];
-const SECRET_SUFFIXES: &[&str] =
-    &[".pem", ".key", ".pfx", ".p12", ".kdbx", ".keychain", ".ovpn", ".gpg", ".asc", ".jks", ".keystore", ".ppk"];
-static SECRET_NAMES: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)(^id_(rsa|dsa|ecdsa|ed25519)\b)|(^\.?env(\..*)?$)|(^\.(netrc|npmrc|pypirc|git-credentials)$)|password|passwd|secret|credential|private[_-]?key|api[_-]?key|token",
-    )
-    .unwrap()
-});
-
-/// File names that typically hold keys, passwords or tokens (paths.looks_secret).
-pub fn looks_secret(name: &str) -> bool {
-    let lowered = name.to_lowercase();
-    SECRET_SUFFIXES.contains(&suffix(&lowered).as_str()) || SECRET_NAMES.is_match(&lowered)
-}
-
-pub(crate) fn skip_dir(name: &str) -> bool {
-    name.starts_with('.') || SKIP_DIRS.contains(&name.to_lowercase().as_str())
-}
-
 #[cfg(windows)]
 fn stat_of(meta: &std::fs::Metadata) -> Stat {
     use std::os::windows::fs::MetadataExt;
-    const EPOCH: i64 = 116_444_736_000_000_000; // 1601 → 1970 in 100 ns ticks
-    let mtime_ns = (meta.last_write_time() as i64 - EPOCH) * 100;
-    let created = (meta.creation_time() as i64 - EPOCH) as f64 / 1e7;
-    Stat { mtime_ns, size: meta.len() as i64, file_time: (mtime_ns as f64 / 1e9).max(created) }
+    const EPOCH: i128 = 116_444_736_000_000_000; // 1601 → 1970 in 100 ns ticks
+    let mtime_100ns = meta.last_write_time() as i128 - EPOCH;
+    let mtime_ns = (mtime_100ns * 100).clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+    let created = (meta.creation_time() as i128 - EPOCH) as f64 / 1e7;
+    let size = (meta.len() as i128).clamp(0, i64::MAX as i128) as i64;
+    Stat {
+        mtime_ns,
+        size,
+        file_time: (mtime_ns as f64 / 1e9).max(created),
+        online_only: is_online_only_cloud(meta),
+    }
 }
 
 #[cfg(not(windows))]
@@ -171,7 +165,14 @@ fn stat_of(meta: &std::fs::Metadata) -> Stat {
     let seconds = |t: std::io::Result<SystemTime>| t.ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
     let mtime = seconds(meta.modified()).unwrap_or_default();
     let created = seconds(meta.created()).map(|d| d.as_secs_f64()).unwrap_or(0.0);
-    Stat { mtime_ns: mtime.as_nanos() as i64, size: meta.len() as i64, file_time: mtime.as_secs_f64().max(created) }
+    let mtime_ns = (mtime.as_nanos() as i128).clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+    let size = (meta.len() as i128).clamp(0, i64::MAX as i128) as i64;
+    Stat {
+        mtime_ns,
+        size,
+        file_time: mtime.as_secs_f64().max(created),
+        online_only: false,
+    }
 }
 
 /// How many files Juno would look at in ``root`` (setup's counts: the index's own walk, nothing is read).
@@ -181,22 +182,28 @@ pub fn count_files(root: &Path) -> usize {
 
 /// Every regular file under ``root`` Juno may read (discover in Python): links, junctions, hidden and system
 /// entries, dot-folders and credential-looking files are skipped, and nothing outside ``root`` is returned.
+/// Online-only OneDrive cloud placeholders are returned with `online_only = true` so they are indexed by name only
+/// without hydrating them; hydrated OneDrive files and WOF-compressed files are indexed in full.
 fn discover(root: &Path) -> Vec<(String, Stat)> {
     let mut found = vec![];
     let mut pending = vec![root.to_path_buf()];
     while let Some(base) = pending.pop() {
         let Ok(entries) = std::fs::read_dir(&base) else { continue };
         for entry in entries.flatten() {
+            // On Windows, entry.metadata() uses cached attributes from FindNextFileW (no extra syscall per file).
+            #[cfg(windows)]
+            let Ok(meta) = entry.metadata() else { continue };
+            #[cfg(not(windows))]
             let Ok(meta) = std::fs::symlink_metadata(entry.path()) else { continue };
             #[cfg(windows)]
             {
                 use std::os::windows::fs::MetadataExt;
-                if meta.file_attributes() & (0x400 | 0x2 | 0x4) != 0 {
-                    continue; // reparse points (links, junctions), hidden and system entries
+                if meta.file_attributes() & (0x2 | 0x4) != 0 {
+                    continue; // hidden and system entries
                 }
             }
-            if meta.file_type().is_symlink() {
-                continue;
+            if is_reparse_link(&meta) {
+                continue; // symlinks and junctions only (keeps OneDrive cloud folders & WOF-compressed files)
             }
             let name = entry.file_name().to_string_lossy().into_owned();
             if meta.is_dir() {
@@ -215,7 +222,7 @@ fn discover(root: &Path) -> Vec<(String, Stat)> {
 pub fn code_files(root: &Path) -> Vec<CodeFile> {
     discover(root)
         .into_iter()
-        .filter(|(p, _)| code_index::is_code(p))
+        .filter(|(p, st)| !st.online_only && code_index::is_code(p))
         .map(|(path, st)| CodeFile { path, size: st.size as u64, mtime_ns: st.mtime_ns })
         .collect()
 }
@@ -229,9 +236,16 @@ pub fn name_terms(path: &str) -> String {
 
 /// os.path.normcase(os.path.realpath(path)): how folders are compared.
 fn canonical(path: &Path) -> String {
-    let real = dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let text = real.to_string_lossy().into_owned();
-    if cfg!(windows) { text.replace('/', "\\").to_lowercase() } else { text }
+    crate::paths::canonical(&path.to_string_lossy())
+}
+
+fn norm_root(s: &str) -> String {
+    let sep = if cfg!(windows) { '\\' } else { '/' };
+    normcase(s).trim_end_matches(sep).to_string()
+}
+
+fn is_sharing_violation(error: &str) -> bool {
+    error.contains("os error 32") || error.contains("os error 33")
 }
 
 // ------------------------------------------------------------------ the database
@@ -287,32 +301,142 @@ fn ids_of(con: &Connection, sql: &str, path: &str) -> Result<Vec<i64>, String> {
 
 /// Everything about these files but their files rows: passages, full-text rows, vectors, PDF tables, layers.
 fn delete_passages(con: &Connection, files: &[String]) -> Result<(), String> {
+    let mut vec_deleted = 0usize;
     for path in files {
         let ids = ids_of(con, "SELECT id FROM segments WHERE path=?1", path)?;
         for batch in ids.chunks(500) {
             let marks = vec!["?"; batch.len()].join(",");
             con.execute(&format!("DELETE FROM fts WHERE rowid IN ({marks})"), rusqlite::params_from_iter(batch)).map_err(|e| e.to_string())?;
-            con.execute(&format!("DELETE FROM vectors WHERE segment_id IN ({marks})"), rusqlite::params_from_iter(batch))
+            vec_deleted += con
+                .execute(&format!("DELETE FROM vectors WHERE segment_id IN ({marks})"), rusqlite::params_from_iter(batch))
                 .map_err(|e| e.to_string())?;
         }
         for sql in ["DELETE FROM segments WHERE path=?1", "DELETE FROM pdf_tables WHERE path=?1", "DELETE FROM layers WHERE path=?1"] {
             con.execute(sql, [path]).map_err(|e| e.to_string())?;
         }
     }
-    touch_vectors(con)
+    if vec_deleted > 0 {
+        touch_vectors(con)?;
+    }
+    Ok(())
 }
 
 fn delete_files(con: &mut Connection, files: &[String]) -> Result<(), String> {
     if files.is_empty() {
         return Ok(());
     }
-    let tx = con.transaction().map_err(|e| e.to_string())?;
+    let tx = con.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
     delete_passages(&tx, files)?;
     for batch in files.chunks(500) {
         let marks = vec!["?"; batch.len()].join(",");
         tx.execute(&format!("DELETE FROM files WHERE path IN ({marks})"), rusqlite::params_from_iter(batch)).map_err(|e| e.to_string())?;
+        tx.execute(&format!("DELETE FROM file_ids WHERE path IN ({marks})"), rusqlite::params_from_iter(batch)).map_err(|e| e.to_string())?;
     }
     tx.commit().map_err(|e| e.to_string())
+}
+
+/// Files that were renamed or moved, within a tracked folder or between two, keep their passages, OCR and vectors: each
+/// file that left its place is matched with a new one by NTFS file id, size and time, and its rows follow it. Returns
+/// the ids of files that are really new. Files indexed before Juno kept ids get theirs here, once.
+fn follow_moves(con: &mut Connection, roots: &Roots, listed: &HashMap<String, Vec<(String, Stat)>>) -> Result<HashMap<String, [u8; 16]>, String> {
+    let rows: Vec<(String, String, i64, i64, Option<Vec<u8>>)> = con
+        .prepare("SELECT f.path, f.root, f.mtime_ns, f.size, i.file_id FROM files f LEFT JOIN file_ids i ON i.path = f.path")
+        .and_then(|mut s| {
+            s.query_map([], |r| {
+                Ok((r.get(0)?, r.get::<_, Option<String>>(1)?.unwrap_or_default(), r.get::<_, Option<i64>>(2)?.unwrap_or(0), r.get::<_, Option<i64>>(3)?.unwrap_or(0), r.get(4)?))
+            })?
+            .collect()
+        })
+        .map_err(|e: rusqlite::Error| e.to_string())?;
+    let known: HashSet<&str> = rows.iter().map(|r| r.0.as_str()).collect();
+    let present: HashMap<&str, &Stat> = listed.values().flatten().map(|(p, st)| (p.as_str(), st)).collect();
+    let mut gone: HashMap<[u8; 16], Vec<(&str, i64, i64)>> = HashMap::new();
+    let mut without_id: Vec<&str> = vec![];
+    for (path, root, mtime, size, id) in &rows {
+        match present.get(path.as_str()) {
+            // gone from a folder that could be listed (not from a drive that is unplugged)
+            None if listed.contains_key(root) => {
+                if let Some(id) = id.as_deref().and_then(|b| <[u8; 16]>::try_from(b).ok()) {
+                    gone.entry(id).or_default().push((path, *mtime, *size));
+                }
+            }
+            Some(st) if id.is_none() && !st.online_only => without_id.push(path),
+            _ => {}
+        }
+    }
+    let mut ids = HashMap::new();
+    let tx = con.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+    for path in without_id {
+        if let Some(id) = ntfs_file_id(Path::new(path)) {
+            tx.prepare_cached("INSERT OR REPLACE INTO file_ids VALUES(?1,?2)")
+                .and_then(|mut s| s.execute(params![path, id.as_slice()]))
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    for (root, found) in listed {
+        for (path, st) in found.iter().filter(|(p, st)| !st.online_only && !known.contains(p.as_str())) {
+            let Some(id) = ntfs_file_id(Path::new(path)) else { continue };
+            let old = gone.get_mut(&id).and_then(|g| {
+                let at = g.iter().position(|(_, m, s)| *m == st.mtime_ns && *s == st.size)?;
+                Some(g.swap_remove(at).0)
+            });
+            match old {
+                Some(old) if suffix(old) == suffix(path) => migrate_file(&tx, roots, old, path, root, &id)?,
+                _ => {
+                    ids.insert(path.clone(), id);
+                }
+            }
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(ids)
+}
+
+/// Migrates a renamed/moved file (matched by 128-bit NTFS FileId + size + mtime) in place without re-reading or re-embedding.
+fn migrate_file(con: &Connection, roots: &Roots, old_path: &str, new_path: &str, new_root: &str, fid: &[u8; 16]) -> Result<(), String> {
+    con.execute("UPDATE files SET path=?1, root=?2 WHERE path=?3", params![new_path, new_root, old_path]).map_err(|e| e.to_string())?;
+    con.execute("UPDATE segments SET path=?1 WHERE path=?2", params![new_path, old_path]).map_err(|e| e.to_string())?;
+    con.execute("UPDATE layers SET path=?1 WHERE path=?2", params![new_path, old_path]).map_err(|e| e.to_string())?;
+    con.execute("UPDATE pdf_tables SET path=?1 WHERE path=?2", params![new_path, old_path]).map_err(|e| e.to_string())?;
+    con.execute("DELETE FROM file_ids WHERE path=?1", [old_path]).map_err(|e| e.to_string())?;
+    con.execute("INSERT OR REPLACE INTO file_ids VALUES(?1,?2)", params![new_path, fid.as_slice()]).map_err(|e| e.to_string())?;
+    let name = name_terms(new_path);
+    let segs: Vec<(i64, String, String, String)> = con
+        .prepare_cached("SELECT id, kind, text, location FROM segments WHERE path=?1")
+        .and_then(|mut s| {
+            s.query_map([new_path], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                    r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                ))
+            })?
+            .collect()
+        })
+        .map_err(|e: rusqlite::Error| e.to_string())?;
+    for (id, kind, text, location) in segs {
+        if kind == "picture" {
+            continue;
+        }
+        let loc = serde_json::from_str::<Value>(if location.is_empty() { "{}" } else { &location })
+            .ok()
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        let passage = if kind == "file" {
+            // found by its name: the new one
+            let passage = name_only(new_path);
+            con.execute("UPDATE segments SET text=?1 WHERE id=?2", params![passage.text, id]).map_err(|e| e.to_string())?;
+            passage
+        } else {
+            Passage { kind, text, loc }
+        };
+        let new_search = search_text(roots, new_path, &passage);
+        con.prepare_cached("UPDATE fts SET text=?1, name=?2 WHERE rowid=?3")
+            .and_then(|mut s| s.execute(params![new_search, name, id]))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 fn insert_passage(con: &Connection, path: &str, order: i64, passage: &Passage, search_text: &str, name: &str) -> Result<i64, String> {
@@ -438,9 +562,15 @@ fn write(con: &Connection, roots: &Roots, root: &str, path: &str, st: &Stat, rea
 }
 
 /// Whether layer 2 must (re)read a file (_needs_text in Python).
-fn needs_text(path: &str, st: &Stat, known: Option<&(i64, i64, String)>, reread_documents: bool) -> bool {
+fn needs_text(path: &str, st: &Stat, known: Option<&(i64, i64, String)>, reread_documents: bool, force: bool) -> bool {
+    if st.online_only {
+        return false; // never hydrate OneDrive online-only files
+    }
     let suffix = suffix(path);
     let media = extract::is_media(&suffix);
+    if force {
+        return extract::unsupported_reason(path).is_none() && !media;
+    }
     let Some((mtime, size, status)) = known else {
         return extract::unsupported_reason(path).is_none() && !media;
     };
@@ -450,6 +580,9 @@ fn needs_text(path: &str, st: &Stat, known: Option<&(i64, i64, String)>, reread_
     }
     if changed || status == "pending" {
         return true;
+    }
+    if status == "unsupported" && extract::MAIL_SUFFIXES.contains(&suffix.as_str()) {
+        return true; // indexed before Juno could read emails
     }
     if reread_documents && REREAD_FOR_ENRICH.contains(&suffix.as_str()) {
         return true;
@@ -464,7 +597,7 @@ fn ocr_switch(con: &mut Connection, ocr_on: bool, meta: &HashMap<String, String>
     if previous == Some(now_value) {
         return Ok(());
     }
-    let tx = con.transaction().map_err(|e| e.to_string())?;
+    let tx = con.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
     if !ocr_on && previous == Some("1") {
         let rows: Vec<(i64, String)> = tx
             .prepare("SELECT id, path FROM segments WHERE json_extract(location, '$.ocr')")
@@ -507,7 +640,7 @@ fn refresh_search_text(con: &mut Connection, roots: &Roots) -> Result<(), String
             .collect()
         })
         .map_err(|e: rusqlite::Error| e.to_string())?;
-    let tx = con.transaction().map_err(|e| e.to_string())?;
+    let tx = con.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
     let mut changed = 0;
     for (id, path, kind, text, location, old) in rows {
         let loc = serde_json::from_str::<Value>(if location.is_empty() { "{}" } else { &location })
@@ -559,11 +692,12 @@ pub fn on_battery() -> bool {
     false
 }
 
+const BUSY_NOTE: &str = "Paused while a full-screen app or a call is on: text is searchable; the rest of indexing waits";
 const BATTERY_NOTE: &str = "On battery: text is searchable; the rest of indexing waits for mains power";
 
 /// Brings the index in ``settings``' data folder up to date with its tracked folders (layers 1 and 2).
 pub fn update(settings: &Settings, embedder: Option<&Embedder>, cancel: &AtomicBool, progress: &mut dyn FnMut(Progress)) -> Result<Summary, String> {
-    update_with(settings, embedder, cancel, progress, false)
+    update_full(settings, embedder, cancel, progress, false, false)
 }
 
 /// ``background``: an automatic run (the folder watcher, the catch-up at start): a quarter of the CPUs, and on battery
@@ -575,6 +709,49 @@ pub fn update_with(
     progress: &mut dyn FnMut(Progress),
     background: bool,
 ) -> Result<Summary, String> {
+    update_full(settings, embedder, cancel, progress, background, false)
+}
+
+/// What a complete run depends on besides the files: with any of it changed, the next catch-up looks properly.
+fn run_key(settings: &Settings, embedder: Option<&Embedder>) -> String {
+    format!(
+        "{SCHEMA_VERSION}|{ENRICH_VERSION}|{}|{}|{:?}|{:?}|{}|{}|{}|{}|{}|{}",
+        crate::code_syntax::VERSION,
+        env!("CARGO_PKG_VERSION"),
+        settings.tracked_folders,
+        settings.folder_since,
+        settings.ocr_enabled,
+        settings.video_interval,
+        settings.picture_search,
+        settings.code_search,
+        embedder.is_some(),
+        crate::ocr::model_dir(&settings.home).is_some() || settings.native_ocr,
+    )
+}
+
+/// True when the drives' change journals show that nothing happened in the tracked folders since the last complete
+/// run with these settings: the catch-up at start has nothing to do.
+pub fn nothing_changed(settings: &Settings, embedder: Option<&Embedder>) -> bool {
+    let Ok(con) = Connection::open_with_flags(settings.db_path(), rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE) else { return false };
+    let _ = con.busy_timeout(Duration::from_secs(5));
+    let Ok(meta) = read_meta(&con) else { return false };
+    let roots: Vec<PathBuf> = settings.tracked_folders.iter().map(|f| crate::paths::realpath(f)).collect();
+    !roots.is_empty()
+        && roots.iter().all(|r| r.is_dir())
+        && meta.get("run_key") == Some(&run_key(settings, embedder))
+        && meta.get("usn_mark").is_some_and(|mark| crate::usn::unchanged_since(mark, &roots, &[crate::paths::realpath(&settings.home)]))
+}
+
+/// Full update entry point. When `force` is true, re-reads document text and re-embeds text passages even if
+/// mtime/size match.
+pub fn update_full(
+    settings: &Settings,
+    embedder: Option<&Embedder>,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(Progress),
+    background: bool,
+    force: bool,
+) -> Result<Summary, String> {
     if settings.contextual_chunks {
         return Err("AI passage contexts are on: this index is still updated by the Juno app".into());
     }
@@ -582,14 +759,25 @@ pub fn update_with(
     let mut summary = Summary { threads: thread_budget(settings, background), ocr_device: "off".into(), ..Summary::default() };
     // Past the text layer a run stops when cancelled, or (an automatic run on battery) pauses until mains power.
     let battery = background && !settings.index_on_battery;
-    let paused = std::cell::Cell::new(false);
+    // So does an automatic run while a full-screen game, a presentation or a call is on (asked at most every 2 s).
+    let busy_pause = background && settings.game_auto_pause;
+    let paused: std::cell::Cell<Option<&'static str>> = std::cell::Cell::new(None);
+    let asked: std::cell::Cell<Option<Instant>> = std::cell::Cell::new(None);
     let stopping = || {
-        if battery && !paused.get() && on_battery() {
-            paused.set(true);
+        if battery && paused.get().is_none() && on_battery() {
+            paused.set(Some("battery"));
         }
-        cancel.load(Ordering::Relaxed) || paused.get()
+        if busy_pause && paused.get().is_none() && asked.get().is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
+            asked.set(Some(Instant::now()));
+            if crate::win_native::user_busy_reason().is_some() {
+                paused.set(Some("busy"));
+            }
+        }
+        cancel.load(Ordering::Relaxed) || paused.get().is_some()
     };
     std::fs::create_dir_all(&settings.home).map_err(|e| e.to_string())?;
+    // before anything is looked at: a change during the run counts as after it
+    let mark = crate::usn::mark(&settings.tracked_folders.iter().map(|f| crate::paths::realpath(f)).collect::<Vec<_>>());
     let mut con = open(&settings.db_path())?;
     let roots = Roots {
         roots: settings
@@ -602,14 +790,14 @@ pub fn update_with(
             })
             .collect(),
     };
-    let tracked: HashSet<&String> = roots.roots.iter().map(|(_, k)| k).collect();
+    let tracked_norm: HashSet<String> = roots.roots.iter().map(|(_, k)| norm_root(k)).collect();
 
-    // Files of folders that are no longer tracked leave the index.
+    // Files of folders that are no longer tracked leave the index; offline/unmounted tracked folders are preserved.
     let rows: Vec<(String, String)> = con
         .prepare("SELECT path, root FROM files")
         .and_then(|mut s| s.query_map([], |r| Ok((r.get(0)?, r.get::<_, Option<String>>(1)?.unwrap_or_default())))?.collect())
         .map_err(|e: rusqlite::Error| e.to_string())?;
-    let stale: Vec<String> = rows.into_iter().filter(|(_, root)| !tracked.contains(root)).map(|(p, _)| p).collect();
+    let stale: Vec<String> = rows.into_iter().filter(|(_, root)| !tracked_norm.contains(&norm_root(root))).map(|(p, _)| p).collect();
     delete_files(&mut con, &stale)?;
     summary.removed += stale.len();
 
@@ -622,6 +810,19 @@ pub fn update_with(
     // Layer 1: names. Every new file is findable by its name, in one transaction per folder.
     let mut code_files: Vec<(String, Vec<CodeFile>)> = vec![]; // per folder, for the code layer
     let mut todo: Vec<(String, String, Stat)> = vec![];
+    let mut online_paths: HashSet<String> = HashSet::new();
+    progress(Progress { phase: "scanning", done: 0, total: 0 });
+    // Every folder is listed before any of them changes, so a file moved from one to another is seen as moved.
+    let mut listed: HashMap<String, Vec<(String, Stat)>> = HashMap::new();
+    for (root, key) in &roots.roots {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        if root.is_dir() {
+            listed.insert(key.clone(), discover(root));
+        }
+    }
+    let new_file_ids = if cancel.load(Ordering::Relaxed) { HashMap::new() } else { follow_moves(&mut con, &roots, &listed)? };
     for (root, key) in &roots.roots {
         if cancel.load(Ordering::Relaxed) {
             break;
@@ -630,9 +831,13 @@ pub fn update_with(
             summary.warnings.push(format!("{} is missing", root.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()));
             continue;
         }
-        progress(Progress { phase: "scanning", done: 0, total: 0 });
-        let found = discover(root);
-        let found_code: Vec<&(String, Stat)> = found.iter().filter(|(p, _)| code_index::is_code(p)).collect();
+        let Some(found) = listed.remove(key) else { continue };
+        for (p, st) in &found {
+            if st.online_only {
+                online_paths.insert(p.clone());
+            }
+        }
+        let found_code: Vec<&(String, Stat)> = found.iter().filter(|(p, st)| !st.online_only && code_index::is_code(p)).collect();
         let mut known: HashMap<String, (i64, i64, String)> = con
             .prepare("SELECT path, mtime_ns, size, status FROM files WHERE root=?1")
             .and_then(|mut s| {
@@ -666,7 +871,7 @@ pub fn update_with(
         let skipped: HashSet<&String> = new.iter().filter(|(p, st)| older(p, st)).map(|(p, _)| p).collect();
         let since = since.filter(|s| meta.get(&format!("since_baseline:{key}")) != Some(&python_float(*s)));
 
-        let tx = con.transaction().map_err(|e| e.to_string())?;
+        let tx = con.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
         for (path, st) in &new {
             if let Some(reason) = extract::unsupported_reason(path) {
                 files_row(&tx, path, key, st, "unsupported", &reason, 0)?;
@@ -676,17 +881,20 @@ pub fn update_with(
             let media = extract::is_media(&suffix(path));
             let passage = name_only(path);
             insert_passage(&tx, path, 0, &passage, &passage.text, &name_terms(path))?;
+            if let Some(fid) = new_file_ids.get(path.as_str()) {
+                tx.prepare_cached("INSERT OR REPLACE INTO file_ids VALUES(?1,?2)")
+                    .and_then(|mut s| s.execute(params![path, fid.as_slice()]))
+                    .map_err(|e| e.to_string())?;
+            }
             if skipped.contains(path) {
                 files_row(&tx, path, key, st, "skipped", SKIPPED_NOTE, 1)?;
                 continue;
             }
-            files_row(&tx, path, key, st, if media { "ok" } else { "pending" }, "", 1)?;
-            if media {
+            let name_only_ok = media || st.online_only;
+            files_row(&tx, path, key, st, if name_only_ok { "ok" } else { "pending" }, "", 1)?;
+            if name_only_ok {
                 summary.add_indexed(path);
             }
-        }
-        if !new.is_empty() {
-            touch_vectors(&tx)?;
         }
         if let Some(since) = since {
             set_meta(&tx, &format!("since_baseline:{key}"), &python_float(since))?;
@@ -695,7 +903,7 @@ pub fn update_with(
 
         let waiting: Vec<(String, String, Stat)> = found
             .iter()
-            .filter(|(p, st)| !skipped.contains(p) && !older(p, st) && needs_text(p, st, known.get(p), reread_documents))
+            .filter(|(p, st)| !skipped.contains(p) && !older(p, st) && needs_text(p, st, known.get(p), reread_documents, force))
             .map(|(p, st)| (key.clone(), p.clone(), *st))
             .collect();
         let rereads = waiting.iter().filter(|(_, p, _)| known.contains_key(p)).count();
@@ -735,18 +943,25 @@ pub fn update_with(
     let total = todo.len();
     progress(Progress { phase: "indexing", done: 0, total });
     let next = AtomicUsize::new(0);
-    let (sender, inbox) = mpsc::sync_channel::<(usize, Read)>(summary.threads * 4);
+    let abort = AtomicBool::new(false);
+    let use_bg = background && settings.eco_qos;
     let written = std::thread::scope(|scope| -> Result<usize, String> {
+        let (sender, inbox) = mpsc::sync_channel::<(usize, Read)>(summary.threads * 4);
         for _ in 0..summary.threads {
             let sender = sender.clone();
-            let (todo, next) = (&todo, &next);
-            scope.spawn(move || loop {
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                if i >= todo.len() || cancel.load(Ordering::Relaxed) {
-                    break;
+            let (todo, next, abort) = (&todo, &next, &abort);
+            scope.spawn(move || {
+                if use_bg {
+                    crate::win_native::set_thread_background(true);
                 }
-                if sender.send((i, read_file(&todo[i].1))).is_err() {
-                    break;
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= todo.len() || cancel.load(Ordering::Relaxed) || abort.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if sender.send((i, read_file(&todo[i].1))).is_err() {
+                        break;
+                    }
                 }
             });
         }
@@ -754,12 +969,14 @@ pub fn update_with(
         let mut waiting: BTreeMap<usize, Read> = BTreeMap::new();
         let (mut at, mut batch_started) = (0usize, Instant::now());
         let sql = |con: &Connection, s: &str| con.execute_batch(s).map_err(|e| e.to_string());
-        sql(&con, "BEGIN")?;
-        for (i, read) in inbox.iter() {
+        sql(&con, "BEGIN IMMEDIATE")?;
+        while let Ok((i, read)) = inbox.recv() {
             waiting.insert(i, read);
             while let Some(read) = waiting.remove(&at) {
                 let (root, path, st) = &todo[at];
                 if let Err(error) = write(&con, &roots, root, path, st, &read, ocr_on) {
+                    abort.store(true, Ordering::Relaxed);
+                    drop(inbox); // unblock any worker waiting on a full channel before scope joins
                     let _ = sql(&con, "ROLLBACK");
                     return Err(error);
                 }
@@ -773,10 +990,23 @@ pub fn update_with(
                     // commit what is written: a stopped run keeps it, and search sees it
                     sql(&con, "COMMIT")?;
                     progress(Progress { phase: "indexing", done: at, total });
-                    sql(&con, "BEGIN")?;
+                    sql(&con, "BEGIN IMMEDIATE")?;
                     batch_started = Instant::now();
                 }
             }
+        }
+        while let Some(read) = waiting.remove(&at) {
+            let (root, path, st) = &todo[at];
+            if let Err(error) = write(&con, &roots, root, path, st, &read, ocr_on) {
+                let _ = sql(&con, "ROLLBACK");
+                return Err(error);
+            }
+            match read.status {
+                "ok" => summary.add_indexed(path),
+                "error" => summary.errors += 1,
+                _ => summary.unsupported += 1,
+            }
+            at += 1;
         }
         sql(&con, "COMMIT")?;
         Ok(at)
@@ -792,13 +1022,19 @@ pub fn update_with(
     }
 
     if let Some(embedder) = embedder.filter(|_| !stopping()) {
+        if force {
+            let tx = con.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+            tx.execute("DELETE FROM vectors WHERE segment_id NOT IN (SELECT id FROM segments WHERE kind='picture')", [])
+                .map_err(|e| e.to_string())?;
+            touch_vectors(&tx)?;
+            tx.commit().map_err(|e| e.to_string())?;
+        }
         summary.embedded += embed_missing(&mut con, embedder, &stopping, progress, &mut summary.warnings)?;
     }
     // Layer 4: OCR of pictures, videos and scanned PDF pages, then vectors for what it read.
     if ocr_on && !stopping() {
-        let interval = settings.video_interval as f64;
         let keys: HashSet<String> = roots.roots.iter().map(|(_, k)| k.clone()).collect();
-        if ocr_layer(&mut con, settings, &roots, &keys, interval, cancel, &stopping, progress, &mut summary)? {
+        if ocr_layer(&mut con, settings, &roots, &keys, &online_paths, use_bg, cancel, &stopping, progress, &mut summary)? {
             if let Some(embedder) = embedder.filter(|_| !stopping()) {
                 let mut quiet = |p: Progress| progress(Progress { phase: "reading pictures", ..p });
                 summary.embedded += embed_missing(&mut con, embedder, &stopping, &mut quiet, &mut summary.warnings)?;
@@ -808,7 +1044,7 @@ pub fn update_with(
     // Layer 5: picture vectors.
     if let Some(embedder) = embedder.filter(|_| settings.picture_search && !stopping()) {
         let keys: HashSet<String> = roots.roots.iter().map(|(_, k)| k.clone()).collect();
-        picture_layer(&mut con, settings, &keys, embedder, &stopping, progress, &mut summary)?;
+        picture_layer(&mut con, settings, &keys, &online_paths, embedder, &stopping, progress, &mut summary)?;
     }
     if embedder.is_some() && !stopping() {
         summary.seconds_to_core = Some(round2(started.elapsed().as_secs_f64()));
@@ -825,17 +1061,22 @@ pub fn update_with(
         }
     }
 
-    if paused.get() && !cancel.load(Ordering::Relaxed) {
-        summary.paused = Some("battery".into());
-        summary.warnings.push(BATTERY_NOTE.into());
+    if let Some(why) = paused.get().filter(|_| !cancel.load(Ordering::Relaxed)) {
+        summary.paused = Some(why.into());
+        summary.warnings.push(if why == "battery" { BATTERY_NOTE } else { BUSY_NOTE }.into());
     }
-    let tx = con.transaction().map_err(|e| e.to_string())?;
+    let tx = con.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
     set_meta(&tx, "last_indexed", &chrono::Local::now().format("%Y-%m-%d %H:%M").to_string())?;
+    // only a run that finished everything lets the next catch-up be skipped
+    let complete = !cancel.load(Ordering::Relaxed) && summary.paused.is_none() && summary.warnings.is_empty() && summary.errors == 0;
+    set_meta(&tx, "run_key", &if complete { run_key(settings, embedder) } else { String::new() })?;
+    set_meta(&tx, "usn_mark", mark.as_deref().filter(|_| complete).unwrap_or(""))?;
     if !cancel.load(Ordering::Relaxed) {
         set_meta(&tx, "search_signature", &signature)?;
         tx.execute("DELETE FROM media_cache WHERE used_at < ?1", [now() - CACHE_DAYS * 86400.0]).map_err(|e| e.to_string())?;
     }
     tx.commit().map_err(|e| e.to_string())?;
+    let _ = con.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
     summary.seconds = round2(started.elapsed().as_secs_f64());
     progress(Progress { phase: "done", done: 1, total: 1 });
     Ok(summary)
@@ -843,12 +1084,25 @@ pub fn update_with(
 
 // ------------------------------------------------------------------ layer 4: OCR
 
+/// How OCR reads: a video's frame interval, and Juno's own models or Windows' built-in reader.
+#[derive(Clone, Copy)]
+struct OcrHow {
+    interval: f64,
+    native: bool,
+}
+
+impl OcrHow {
+    fn version(self) -> &'static str {
+        if self.native { OCR_VERSION_WINDOWS } else { OCR_VERSION }
+    }
+}
+
 /// What a file's OCR was read with (a video also with its frame interval).
-fn ocr_signature(path: &str, interval: f64) -> String {
+fn ocr_signature(path: &str, how: OcrHow) -> String {
     if extract::VIDEO_SUFFIXES.contains(&suffix(path).as_str()) {
-        format!("{OCR_VERSION}|video:{}", interval as i64)
+        format!("{}|video:{}", how.version(), how.interval as i64)
     } else {
-        OCR_VERSION.to_string()
+        how.version().to_string()
     }
 }
 
@@ -917,15 +1171,15 @@ fn mtime_size(path: &str) -> std::io::Result<(i64, i64)> {
 }
 
 /// The media_cache signatures a file's OCR read may be found under, in the order they are tried.
-fn ocr_cache_keys(path: &str, interval: f64) -> Vec<String> {
+fn ocr_cache_keys(path: &str, how: OcrHow) -> Vec<String> {
     if suffix(path) == ".pdf" {
-        vec![format!("{OCR_VERSION}|{PDF_READER}"), format!("{OCR_VERSION}|{PDF_OCR_WITHOUT_TABLES}")]
+        vec![format!("{}|{PDF_READER}", how.version()), format!("{}|{PDF_OCR_WITHOUT_TABLES}", how.version())]
     } else {
-        vec![ocr_signature(path, interval)]
+        vec![ocr_signature(path, how)]
     }
 }
 
-fn ocr_read(ocr: &crate::ocr::Ocr, home: &Path, path: &str, interval: f64, halt: &AtomicBool, cached: &HashSet<(String, String)>) -> OcrRead {
+fn ocr_read(ocr: &crate::ocr::Ocr, home: &Path, path: &str, how: OcrHow, halt: &AtomicBool, cached: &HashSet<(String, String)>) -> OcrRead {
     let mut result = OcrRead { path: path.to_string(), ..OcrRead::default() };
     if halt.load(Ordering::Relaxed) {
         result.cancelled = true;
@@ -946,12 +1200,12 @@ fn ocr_read(ocr: &crate::ocr::Ocr, home: &Path, path: &str, interval: f64, halt:
             return result;
         }
     };
-    if let Some(key) = ocr_cache_keys(path, interval).into_iter().find(|k| cached.contains(&(result.hash.clone(), k.clone()))) {
+    if let Some(key) = ocr_cache_keys(path, how).into_iter().find(|k| cached.contains(&(result.hash.clone(), k.clone()))) {
         result.cached = Some(key);
         return result;
     }
     let began = Instant::now();
-    match crate::media::ocr_passages(ocr, home, path, interval, halt) {
+    match crate::media::ocr_passages(ocr, home, path, how.interval, halt) {
         Ok(passages) => result.passages = passages,
         Err(error) => {
             let text = error.to_string();
@@ -977,12 +1231,21 @@ fn ocr_layer(
     settings: &Settings,
     roots: &Roots,
     keys: &HashSet<String>,
-    interval: f64,
+    online_paths: &HashSet<String>,
+    use_bg: bool,
     cancel: &AtomicBool,
     stopping: &dyn Fn() -> bool,
     progress: &mut dyn FnMut(Progress),
     summary: &mut Summary,
 ) -> Result<bool, String> {
+    let ocr = match crate::ocr::Ocr::for_settings(settings, summary.threads) {
+        Ok(ocr) => ocr,
+        Err(reason) => {
+            summary.warnings.push(reason);
+            return Ok(false);
+        }
+    };
+    let how = OcrHow { interval: settings.video_interval as f64, native: ocr.is_native() };
     let rows: Vec<(String, String, Option<String>, Option<String>)> = con
         .prepare(
             "SELECT f.path, f.root, l.signature, l.status FROM files f LEFT JOIN layers l ON l.path = f.path AND l.layer = 'ocr' \
@@ -993,12 +1256,12 @@ fn ocr_layer(
     let mut jobs: Vec<String> = rows
         .into_iter()
         .filter(|(path, root, signature, status)| {
-            if !keys.contains(root) {
+            if !keys.contains(root) || online_paths.contains(path) {
                 return false;
             }
             let s = suffix(path);
             if extract::is_media(&s) {
-                status.is_none() || status.as_deref() == Some("pending") || signature.as_deref() != Some(ocr_signature(path, interval).as_str())
+                status.is_none() || status.as_deref() == Some("pending") || signature.as_deref() != Some(ocr_signature(path, how).as_str())
             } else {
                 s == ".pdf" && status.as_deref() == Some("pending")
             }
@@ -1008,45 +1271,52 @@ fn ocr_layer(
     if jobs.is_empty() {
         return Ok(false);
     }
-    let Some(dir) = crate::ocr::model_dir(&settings.home) else {
-        summary.warnings.push(crate::ocr::missing(&settings.home).unwrap_or_default());
-        return Ok(false);
-    };
     jobs.sort_by_key(|p| ocr_priority(p)); // stable: the rest in the order found
     let cached: HashSet<(String, String)> = con
         .prepare("SELECT hash, signature FROM media_cache WHERE layer='ocr'")
         .and_then(|mut s| s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect())
         .map_err(|e: rusqlite::Error| e.to_string())?;
-    let ocr = crate::ocr::Ocr::new(dir, summary.threads);
-    summary.ocr_device = "cpu".into();
+    summary.ocr_device = ocr.device().into();
     let total = jobs.len();
     let next = AtomicUsize::new(0);
     let halt = AtomicBool::new(false);
     let home = settings.home.clone();
-    let (sender, inbox) = mpsc::channel::<OcrRead>();
     let mut written = false;
     std::thread::scope(|scope| -> Result<(), String> {
+        let (sender, inbox) = mpsc::channel::<OcrRead>();
         for _ in 0..ocr.engine_count().min(total) {
             let sender = sender.clone();
             let (jobs, next, halt, cached, ocr, home) = (&jobs, &next, &halt, &cached, &ocr, &home);
-            scope.spawn(move || loop {
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                if i >= jobs.len() {
-                    break;
+            scope.spawn(move || {
+                if use_bg {
+                    crate::win_native::set_thread_background(true);
                 }
-                if sender.send(ocr_read(ocr, home, &jobs[i], interval, halt, cached)).is_err() {
-                    break;
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= jobs.len() || halt.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if sender.send(ocr_read(ocr, home, &jobs[i], how, halt, cached)).is_err() {
+                        break;
+                    }
                 }
             });
         }
         drop(sender);
         let mut done = 0;
         progress(Progress { phase: "reading pictures", done, total });
-        for result in inbox.iter() {
+        while let Ok(result) = inbox.recv() {
             if cancel.load(Ordering::Relaxed) || stopping() {
                 halt.store(true, Ordering::Relaxed);
             }
-            written |= apply_ocr(con, roots, interval, result, summary)?;
+            match apply_ocr(con, roots, how, result, summary) {
+                Ok(did_write) => written |= did_write,
+                Err(error) => {
+                    halt.store(true, Ordering::Relaxed);
+                    drop(inbox);
+                    return Err(error);
+                }
+            }
             done += 1;
             progress(Progress { phase: "reading pictures", done, total });
         }
@@ -1057,7 +1327,7 @@ fn ocr_layer(
 
 /// Stores one OCR result (_apply_ocr): its text passages replace the file's, its picture vectors stay. Dropped when the
 /// file changed since it was read. True when passages were written.
-fn apply_ocr(con: &mut Connection, roots: &Roots, interval: f64, result: OcrRead, summary: &mut Summary) -> Result<bool, String> {
+fn apply_ocr(con: &mut Connection, roots: &Roots, how: OcrHow, result: OcrRead, summary: &mut Summary) -> Result<bool, String> {
     let path = result.path.as_str();
     let row: Option<(String, i64, i64, String)> = con
         .query_row("SELECT root, mtime_ns, size, status FROM files WHERE path=?1", [path], |r| {
@@ -1070,15 +1340,16 @@ fn apply_ocr(con: &mut Connection, roots: &Roots, interval: f64, result: OcrRead
     if result.changed || (mtime, size) != stat {
         return Ok(false); // the file changed while it was read: the next update reads it again
     }
-    let signature = ocr_signature(path, interval);
+    let signature = ocr_signature(path, how);
     let detail: Option<String> = con
         .query_row("SELECT detail FROM layers WHERE path=?1 AND layer='ocr'", [path], |r| r.get(0))
         .optional()
         .map_err(|e| e.to_string())?
         .flatten();
-    let tx = con.transaction().map_err(|e| e.to_string())?;
+    let tx = con.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
     if let Some(error) = &result.error {
-        tx.execute("INSERT OR REPLACE INTO layers VALUES(?1,?2,?3,?4,?5,?6,?7,?8)", params![path, "ocr", signature, "error", error, detail, 0.0, now()])
+        let layer_status = if is_sharing_violation(error) { "pending" } else { "error" };
+        tx.execute("INSERT OR REPLACE INTO layers VALUES(?1,?2,?3,?4,?5,?6,?7,?8)", params![path, "ocr", signature, layer_status, error, detail, 0.0, now()])
             .map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
         return Ok(false);
@@ -1099,7 +1370,7 @@ fn apply_ocr(con: &mut Connection, roots: &Roots, interval: f64, result: OcrRead
             cached_passages(&payload)?
         }
         None => {
-            let key = ocr_cache_keys(path, interval).pop().unwrap_or_default();
+            let key = ocr_cache_keys(path, how).pop().unwrap_or_default();
             let rows: Vec<Value> = result.passages.iter().map(|p| json!([p.kind, p.text, Value::Object(p.loc.clone())])).collect();
             tx.execute("INSERT OR REPLACE INTO media_cache VALUES(?1,?2,?3,?4,?5)", params![result.hash, "ocr", key, python_json(&Value::Array(rows)).into_bytes(), now()])
                 .map_err(|e| e.to_string())?;
@@ -1110,12 +1381,24 @@ fn apply_ocr(con: &mut Connection, roots: &Roots, interval: f64, result: OcrRead
     let (mut status, mut error) = ("ok", String::new());
     if passages.is_empty() {
         if pdf {
-            (status, error) = ("error", "No readable text".to_string());
+            let has_pictures: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM segments WHERE path=?1 AND kind='picture') OR \
+                            EXISTS(SELECT 1 FROM layers WHERE path=?1 AND layer='picture')",
+                    [path],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false);
+            if has_pictures {
+                passages = vec![name_only(path)]; // keep image-only scanned PDF searchable by filename & picture vectors
+            } else {
+                (status, error) = ("error", "No readable text".to_string());
+            }
         } else {
             passages = vec![name_only(path)];
         }
     }
-    let st = Stat { mtime_ns: mtime, size, file_time: 0.0 };
+    let st = Stat { mtime_ns: mtime, size, file_time: 0.0, online_only: false };
     write_text_passages(&tx, roots, &root, path, &st, status, &error, &passages)?;
     if tables {
         tx.execute("INSERT OR REPLACE INTO pdf_tables VALUES(?1,?2)", params![path, PDF_READER]).map_err(|e| e.to_string())?;
@@ -1202,12 +1485,17 @@ fn unpack_pictures(blob: &[u8]) -> Option<Found> {
     let split = blob.iter().position(|b| *b == b'\n')?;
     let head: Value = serde_json::from_slice(&blob[..split]).ok()?;
     let dim = head["dim"].as_u64()? as usize;
-    if dim == 0 {
-        return Some(vec![]);
-    }
-    let numbers: Vec<f64> = blob[split + 1..].chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64).collect();
     let locations = head["locations"].as_array()?;
-    Some(locations.iter().zip(numbers.chunks(dim)).filter_map(|(loc, v)| Some((loc.as_object()?.clone(), v.to_vec()))).collect())
+    let raw = &blob[split + 1..];
+    if dim == 0 {
+        return if locations.is_empty() && raw.is_empty() { Some(vec![]) } else { None };
+    }
+    let expected = locations.len().checked_mul(dim)?.checked_mul(4)?;
+    if raw.len() != expected {
+        return None;
+    }
+    let numbers: Vec<f64> = raw.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64).collect();
+    Some(locations.iter().zip(numbers.chunks_exact(dim)).filter_map(|(loc, v)| Some((loc.as_object()?.clone(), v.to_vec()))).collect())
 }
 
 /// Replaces a file's picture vectors with ``found``; caches them under ``digest`` (_store_pictures).
@@ -1217,7 +1505,7 @@ fn store_pictures(con: &mut Connection, path: &str, signature: &str, found: &Fou
         .optional()
         .map_err(|e| e.to_string())?
         .flatten();
-    let tx = con.transaction().map_err(|e| e.to_string())?;
+    let tx = con.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
     let old = ids_of(&tx, "SELECT id FROM segments WHERE path=?1 AND kind='picture'", path)?;
     delete_segments(&tx, &old)?;
     for (number, (loc, vector)) in found.iter().enumerate() {
@@ -1245,10 +1533,12 @@ fn store_pictures(con: &mut Connection, path: &str, signature: &str, found: &Fou
 
 /// Layer 5: a vector for every picture, up to 8 keyframes per video and each scanned PDF page whose picture layer is
 /// missing, pending or from another model (_embed_pictures). A failed batch pauses the layer until the next run.
+#[allow(clippy::too_many_arguments)]
 fn picture_layer(
     con: &mut Connection,
     settings: &Settings,
     keys: &HashSet<String>,
+    online_paths: &HashSet<String>,
     embedder: &Embedder,
     stopping: &dyn Fn() -> bool,
     progress: &mut dyn FnMut(Progress),
@@ -1270,7 +1560,7 @@ fn picture_layer(
         .map_err(|e: rusqlite::Error| e.to_string())?;
     let mut todo: Vec<(String, Vec<i64>, Option<String>)> = vec![];
     for (path, root, done, status, detail) in rows {
-        if !keys.contains(&root) {
+        if !keys.contains(&root) || online_paths.contains(&path) {
             continue;
         }
         let s = suffix(&path);
@@ -1325,12 +1615,15 @@ fn picture_layer(
         });
         let frames = match read {
             Ok((digest, Some(stored))) => {
-                let found = unpack_pictures(&stored).ok_or("Unreadable cached picture vectors")?;
-                store_pictures(con, &path, &signature, &found, None)?;
-                con.execute("UPDATE media_cache SET used_at=?1 WHERE hash=?2 AND layer='picture' AND signature=?3", params![now(), digest, signature])
-                    .map_err(|e| e.to_string())?;
-                summary.cache_hits += 1;
-                continue;
+                if let Some(found) = unpack_pictures(&stored) {
+                    store_pictures(con, &path, &signature, &found, None)?;
+                    con.execute("UPDATE media_cache SET used_at=?1 WHERE hash=?2 AND layer='picture' AND signature=?3", params![now(), digest, signature])
+                        .map_err(|e| e.to_string())?;
+                    summary.cache_hits += 1;
+                    continue;
+                }
+                // Corrupt/truncated cache entry: treat as a cache miss and recompute.
+                crate::media::picture_frames(&settings.home, &path, &pages, crate::embed::PICTURE_SIDE).map(|f| (digest, f))
             }
             Ok((digest, None)) => crate::media::picture_frames(&settings.home, &path, &pages, crate::embed::PICTURE_SIDE).map(|f| (digest, f)),
             Err(error) => Err(error),
@@ -1342,16 +1635,18 @@ fn picture_layer(
                 if images >= crate::embed::PICTURE_BATCH {
                     images = 0;
                     if !flush(con, &mut pending, summary)? {
+                        embedder.runtime.release("index", Duration::from_secs(crate::runtime::LINGER_SECONDS));
                         return Ok(());
                     }
                 }
             }
             Err(error) => {
-                // unreadable now: recorded, tried again when the file changes
+                // unreadable now: recorded, tried again when the file changes (or next run for sharing violations)
                 let error: String = if error.is_empty() { "Could not read the file".into() } else { error.chars().take(300).collect() };
+                let layer_status = if is_sharing_violation(&error) { "pending" } else { "error" };
                 con.execute(
                     "INSERT OR REPLACE INTO layers VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
-                    params![path, "picture", signature, "error", error, detail, 0, now()],
+                    params![path, "picture", signature, layer_status, error, detail, 0, now()],
                 )
                 .map_err(|e| e.to_string())?;
             }
@@ -1361,6 +1656,7 @@ fn picture_layer(
         flush(con, &mut pending, summary)?;
     }
     progress(Progress { phase: "embedding pictures", done: total, total });
+    embedder.runtime.release("index", Duration::from_secs(crate::runtime::LINGER_SECONDS));
     Ok(())
 }
 
@@ -1400,10 +1696,20 @@ fn update_code(
 fn embed_missing(con: &mut Connection, embedder: &Embedder, stopping: &dyn Fn() -> bool, progress: &mut dyn FnMut(Progress), warnings: &mut Vec<String>) -> Result<usize, String> {
     let signature = crate::index::vector_signature(SIGNATURE);
     let meta = read_meta(con)?;
-    if meta.get("embed_signature") != Some(&signature) {
-        let tx = con.transaction().map_err(|e| e.to_string())?;
-        tx.execute("DELETE FROM vectors", []).map_err(|e| e.to_string())?;
+    let old_sig = meta.get("embed_signature").map(String::as_str);
+    if old_sig != Some(signature.as_str()) {
+        let tx = con.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+        let old_model = old_sig.and_then(|s| s.split('|').next());
+        let new_model = signature.split('|').next();
+        if old_model.is_some() && old_model == new_model {
+            // Only the text header format changed: preserve picture vectors.
+            tx.execute("DELETE FROM vectors WHERE segment_id NOT IN (SELECT id FROM segments WHERE kind='picture')", [])
+                .map_err(|e| e.to_string())?;
+        } else {
+            tx.execute("DELETE FROM vectors", []).map_err(|e| e.to_string())?;
+        }
         set_meta(&tx, "embed_signature", &signature)?;
+        touch_vectors(&tx)?;
         tx.commit().map_err(|e| e.to_string())?;
     }
     // what keyword search sees too: the passage with its header
@@ -1447,7 +1753,7 @@ fn embed_missing(con: &mut Connection, embedder: &Embedder, stopping: &dyn Fn() 
                 break Ok(());
             }
         };
-        let tx = con.transaction().map_err(|e| e.to_string())?;
+        let tx = con.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
         for ((id, _, _), vector) in batch.iter().zip(&vectors) {
             // stored as Python stores it: float32, at unit length in float32
             let mut values: Vec<f32> = vector.iter().map(|x| *x as f32).collect();
@@ -1470,6 +1776,74 @@ fn embed_missing(con: &mut Connection, embedder: &Embedder, stopping: &dyn Fn() 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn run(settings: &Settings) -> Summary {
+        update(settings, None, &AtomicBool::new(false), &mut |_| {}).unwrap()
+    }
+
+    fn rows(settings: &Settings) -> HashMap<String, i64> {
+        let con = Connection::open(settings.db_path()).unwrap();
+        let mut s = con.prepare("SELECT path, min(id) FROM segments GROUP BY path").unwrap();
+        let found = s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get(1)?))).unwrap();
+        found.flatten().map(|(p, id)| (Path::new(&p).file_name().unwrap().to_string_lossy().into_owned(), id)).collect()
+    }
+
+    /// A renamed file, one moved to another tracked folder, and one indexed before ids were kept all keep their rows; a
+    /// picture is found by its new name only. And what a search may be limited to: a file, several, a folder.
+    #[cfg(windows)]
+    #[test]
+    fn moves_keep_what_was_read_and_scopes_hold() {
+        let base = dunce::canonicalize(std::env::temp_dir()).unwrap().join(format!("juno-moves-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (a, b, home) = (base.join("a"), base.join("b"), base.join("home"));
+        for folder in [a.join("deep"), b.clone(), home.clone()] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        for (name, text) in [("one.txt", "penguins march"), ("two.txt", "ferrets dig"), ("old.txt", "otters swim"), ("deep\\in.txt", "penguins sleep")] {
+            std::fs::write(a.join(name), text).unwrap();
+        }
+        std::fs::write(a.join("aardvark.png"), b"not really a picture").unwrap();
+        std::fs::write(home.join("settings.json"), json!({"tracked_folders": [a, b], "ocr_enabled": false, "code_search": false}).to_string()).unwrap();
+        let settings = Settings::load(&home);
+        run(&settings);
+        Connection::open(settings.db_path()).unwrap().execute("DELETE FROM file_ids", []).unwrap(); // as 0.2.5 left it
+        run(&settings);
+        let before = rows(&settings);
+        std::fs::rename(a.join("one.txt"), a.join("uno.txt")).unwrap();
+        std::fs::rename(a.join("two.txt"), b.join("two.txt")).unwrap();
+        std::fs::rename(a.join("old.txt"), b.join("new.txt")).unwrap();
+        std::fs::rename(a.join("aardvark.png"), b.join("zebra.png")).unwrap();
+        let summary = run(&settings);
+        assert_eq!((summary.indexed, summary.removed), (0, 0), "nothing is read again or dropped");
+        let after = rows(&settings);
+        for (old, new) in [("one.txt", "uno.txt"), ("two.txt", "two.txt"), ("old.txt", "new.txt"), ("aardvark.png", "zebra.png")] {
+            assert_eq!(before[old], after[new], "{old} → {new}");
+        }
+        let index = crate::index::Index::open(&settings).unwrap();
+        let find = |query: &str, path: Option<String>| -> Vec<String> {
+            let options = crate::index::SearchOptions { path, include_weak: true, ..Default::default() };
+            let mut names: Vec<String> = index.search(query, &options, None).unwrap().into_iter().map(|r| r.filename).collect();
+            names.sort();
+            names.dedup();
+            names
+        };
+        assert!(find("aardvark", None).is_empty());
+        assert_eq!(find("zebra", None), ["zebra.png"]);
+        let path = |p: PathBuf| p.to_string_lossy().into_owned();
+        assert_eq!(find("penguins", None), ["in.txt", "uno.txt"]);
+        assert_eq!(find("penguins", Some(path(a.join("deep")).to_uppercase())), ["in.txt"], "a folder, however it is written");
+        assert_eq!(find("penguins", Some(path(b.clone()))), Vec::<String>::new());
+        assert_eq!(find("penguins ferrets", Some(format!("{}\n{}", path(a.join("uno.txt")), path(b.clone())))), ["two.txt", "uno.txt"]);
+        // the journal says whether the next start has anything to do
+        if crate::usn::mark(&settings.tracked_folders).is_some() {
+            run(&settings);
+            assert!(nothing_changed(&settings, None));
+            std::fs::write(b.join("more.txt"), "new").unwrap();
+            assert!(!nothing_changed(&settings, None));
+        }
+        drop(index);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn picture_cache_round_trip() {

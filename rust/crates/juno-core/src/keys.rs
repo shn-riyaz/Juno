@@ -27,9 +27,13 @@ fn read(target: &str) -> Option<(String, String)> {
             }
             String::from_utf16_lossy(std::slice::from_raw_parts(credential.UserName, n))
         };
-        let blob = std::slice::from_raw_parts(credential.CredentialBlob, credential.CredentialBlobSize as usize);
-        let units: Vec<u16> = blob.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
-        let secret = String::from_utf16_lossy(&units);
+        let secret = if credential.CredentialBlob.is_null() || credential.CredentialBlobSize == 0 {
+            String::new()
+        } else {
+            let blob = std::slice::from_raw_parts(credential.CredentialBlob, credential.CredentialBlobSize as usize);
+            let units: Vec<u16> = blob.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+            String::from_utf16_lossy(&units)
+        };
         CredFree(found as _);
         Some((user, secret))
     }
@@ -101,6 +105,10 @@ fn remove(_target: &str) {}
 /// Stores ``value`` under ``name`` (empty: removes it), as keyring's set_password does: the credential named after the
 /// service holds the newest key, and one it held for another name moves to '<name>@<service>'.
 pub fn put(name: &str, value: &str) -> Result<(), String> {
+    if value.trim().is_empty() {
+        delete(name);
+        return Ok(());
+    }
     put_in(SERVICE, name, value)
 }
 

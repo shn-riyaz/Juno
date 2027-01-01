@@ -88,10 +88,16 @@ fn with_document<T>(path: &str, f: impl FnOnce(*mut m::fz_context, *mut m::fz_do
 unsafe fn page_text(c: *mut m::fz_context, doc: *mut m::fz_document, number: i32) -> Result<String, String> {
     let options = m::fz_stext_options { flags: TEXT_FLAGS, scale: 1.0, clip: std::mem::zeroed() };
     let page = call(|e| m::mupdf_load_page(c, doc, number, e))?;
-    let text = call(|e| m::mupdf_new_stext_page_from_page(c, page, &options, e)).map(|stext| {
+    if page.is_null() {
+        return Err("Could not load the page".into());
+    }
+    let text = call(|e| m::mupdf_new_stext_page_from_page(c, page, &options, e)).and_then(|stext| {
+        if stext.is_null() {
+            return Err("Could not read the page text".into());
+        }
         let text = plain_text(stext);
         m::fz_drop_stext_page(c, stext);
-        text
+        Ok(text)
     });
     m::fz_drop_page(c, page);
     text
@@ -100,30 +106,72 @@ unsafe fn page_text(c: *mut m::fz_context, doc: *mut m::fz_document, number: i32
 /// Page ``number`` (0-based) drawn as an RGB picture, ``zoom`` times 72 dpi, annotations included (pymupdf's
 /// page.get_pixmap).
 unsafe fn render(c: *mut m::fz_context, doc: *mut m::fz_document, number: i32, zoom: f32) -> Result<Img, String> {
+    const MAX_PIXELS: usize = 64 * 1024 * 1024;
+    if !zoom.is_finite() || zoom <= 0.0 {
+        return Err("Invalid page zoom".into());
+    }
     let page = call(|e| m::mupdf_load_page(c, doc, number, e))?;
+    if page.is_null() {
+        return Err("Could not load the page".into());
+    }
     let pixmap = call(|e| m::mupdf_page_to_pixmap(c, page, m::fz_scale(zoom, zoom), m::fz_device_rgb(c), false, true, e));
     m::fz_drop_page(c, page);
     let pixmap = pixmap?;
     if pixmap.is_null() {
         return Err("Could not draw the page".into());
     }
-    let (w, h) = (m::fz_pixmap_width(c, pixmap).max(0) as usize, m::fz_pixmap_height(c, pixmap).max(0) as usize);
-    let (stride, n) = (m::fz_pixmap_stride(c, pixmap) as usize, m::fz_pixmap_components(c, pixmap) as usize);
+    let raw_w = m::fz_pixmap_width(c, pixmap);
+    let raw_h = m::fz_pixmap_height(c, pixmap);
+    let raw_stride = m::fz_pixmap_stride(c, pixmap);
+    let raw_n = m::fz_pixmap_components(c, pixmap);
+    if raw_w <= 0 || raw_h <= 0 || raw_stride < 0 || raw_n < 3 {
+        m::fz_drop_pixmap(c, pixmap);
+        return Err("Could not draw the page".into());
+    }
+    let (w, h, stride, n) = (raw_w as usize, raw_h as usize, raw_stride as usize, raw_n as usize);
+    let row_bytes = w.checked_mul(n);
+    let pixels = w.checked_mul(h);
+    let out_bytes = pixels.and_then(|p| p.checked_mul(3));
+    let (Some(row_bytes), Some(pixels), Some(out_bytes)) = (row_bytes, pixels, out_bytes) else {
+        m::fz_drop_pixmap(c, pixmap);
+        return Err("Page image is too large".into());
+    };
+    if pixels > MAX_PIXELS || stride < row_bytes {
+        m::fz_drop_pixmap(c, pixmap);
+        return Err("Could not draw the page".into());
+    }
     let samples = m::fz_pixmap_samples(c, pixmap);
-    let mut data = Vec::with_capacity(w * h * 3);
-    if !samples.is_null() && n >= 3 {
-        for y in 0..h {
-            let row = std::slice::from_raw_parts(samples.add(y * stride), w * n);
-            for px in row.chunks_exact(n) {
-                data.extend_from_slice(&px[..3]);
-            }
+    if samples.is_null() {
+        m::fz_drop_pixmap(c, pixmap);
+        return Err("Could not draw the page".into());
+    }
+    let mut data = Vec::new();
+    if data.try_reserve_exact(out_bytes).is_err() {
+        m::fz_drop_pixmap(c, pixmap);
+        return Err("Not enough memory to draw the page".into());
+    }
+    for y in 0..h {
+        let row = std::slice::from_raw_parts(samples.add(y * stride), row_bytes);
+        for px in row.chunks_exact(n) {
+            data.extend_from_slice(&px[..3]);
         }
     }
     m::fz_drop_pixmap(c, pixmap);
-    if data.len() != w * h * 3 {
+    if data.len() != out_bytes {
         return Err("Could not draw the page".into());
     }
     Ok(Img::from_raw(w, h, 3, data))
+}
+
+unsafe fn page_longest(c: *mut m::fz_context, doc: *mut m::fz_document, number: i32) -> Result<f32, String> {
+    let page = call(|e| m::mupdf_load_page(c, doc, number, e))?;
+    if page.is_null() {
+        return Err("Could not load the page".into());
+    }
+    let rect = call(|e| m::mupdf_bound_page(c, page, e));
+    m::fz_drop_page(c, page);
+    let bounds = rect?;
+    Ok((bounds.x1 - bounds.x0).max(bounds.y1 - bounds.y0).max(1.0))
 }
 
 /// The text of each page, as pymupdf's page.get_text('text') gives it.
@@ -141,7 +189,9 @@ pub fn pages_with_ocr(path: &str, read: &dyn Fn(&Img) -> Result<String, String>)
             let mut text = clean(&unsafe { page_text(c, doc, index) }?);
             let mut ocr = false;
             if text.chars().count() < 20 {
-                text = clean(&read(&unsafe { render(c, doc, index, 200.0 / 72.0) }?)?);
+                let longest = unsafe { page_longest(c, doc, index) }?;
+                let zoom = (200.0 / 72.0_f32).min(crate::ocr::MAX_SIDE as f32 / longest);
+                text = clean(&read(&unsafe { render(c, doc, index, zoom) }?)?);
                 if !crate::media::meaningful(&text) {
                     continue;
                 }
@@ -170,13 +220,7 @@ pub fn page_pictures(path: &str, pages: &[i64], side: usize) -> Result<Vec<(i64,
             if number < 1 || number > count as i64 {
                 continue;
             }
-            let bounds = unsafe {
-                let page = call(|e| m::mupdf_load_page(c, doc, number as i32 - 1, e))?;
-                let rect = call(|e| m::mupdf_bound_page(c, page, e));
-                m::fz_drop_page(c, page);
-                rect?
-            };
-            let longest = (bounds.x1 - bounds.x0).max(bounds.y1 - bounds.y0).max(1.0);
+            let longest = unsafe { page_longest(c, doc, number as i32 - 1) }?;
             let zoom = (side as f64 / longest as f64) as f32;
             found.push((number, unsafe { render(c, doc, number as i32 - 1, zoom) }?));
         }

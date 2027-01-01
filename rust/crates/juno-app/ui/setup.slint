@@ -172,199 +172,212 @@ component Ready inherits HorizontalLayout {
 }
 
 export component SetupView inherits Rectangle {
-    // ---- the steps
-    Rectangle {
+    // ---- the steps, inside a scrollable viewport so extra folders never clip
+    body-scroll := Flickable {
         x: 30px;
         y: 12px;
         width: parent.width - 60px;
         height: parent.height - 12px - 50px;
+        content-height: step-content.preferred-height;
 
-        // ---------------------------------------------------- 1: folders
-        if Setup.step == 0: VerticalLayout {
-            spacing: 10px;
+        step-content := VerticalLayout {
+            width: body-scroll.width;
             alignment: start;
-            Text { text: "You can change these later in Settings."; color: Theme.secondary; font-size: 13px; }
-            Card {
-                for folder[i] in Setup.folders: Rectangle {
-                    height: 38px;
-                    CheckBox {
-                        x: 0;
-                        y: (parent.height - self.height) / 2;
-                        checked: folder.ticked;
-                        enabled: !folder.tracked;
-                        toggled(on) => { Setup.tick(i, on); }
-                    }
-                    Text {
-                        x: 30px;
-                        width: 130px;
-                        text: folder.name;
-                        color: Theme.text;
-                        font-size: 13px;
-                        font-weight: 600;
-                        vertical-alignment: center;
-                        overflow: elide;
-                    }
-                    Text {
-                        x: 166px;
-                        width: parent.width - 166px - 110px;
-                        text: folder.path;
-                        color: Theme.tertiary;
-                        font-size: 11.5px;
-                        vertical-alignment: center;
-                        overflow: elide;
-                    }
-                    Text {
-                        x: parent.width - self.width;
-                        width: 100px;
-                        text: folder.count;
-                        color: Theme.secondary;
-                        font-size: 11.5px;
-                        horizontal-alignment: right;
-                        vertical-alignment: center;
-                    }
-                    if i > 0: Rectangle { y: 0; height: 1px; background: Theme.separator; }
-                }
-            }
-            HorizontalLayout {
+
+            // ---------------------------------------------------- 1: folders
+            if Setup.step == 0: VerticalLayout {
+                spacing: 10px;
                 alignment: start;
-                LinkButton { text: "Add another folder…"; clicked => { Setup.add-folder(); } }
+                Text { text: "You can change these later in Settings."; color: Theme.secondary; font-size: 13px; }
+                Card {
+                    for folder[i] in Setup.folders: Rectangle {
+                        height: 38px;
+                        CheckBox {
+                            x: 0;
+                            y: (parent.height - self.height) / 2;
+                            checked: folder.ticked;
+                            enabled: !folder.tracked;
+                            toggled(on) => { Setup.tick(i, on); }
+                        }
+                        Text {
+                            x: 30px;
+                            width: 130px;
+                            text: folder.name;
+                            color: Theme.text;
+                            font-size: 13px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        Text {
+                            x: 166px;
+                            width: parent.width - 166px - 110px;
+                            text: folder.path;
+                            color: Theme.tertiary;
+                            font-size: 11.5px;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        Text {
+                            x: parent.width - self.width;
+                            width: 100px;
+                            text: folder.count;
+                            color: Theme.secondary;
+                            font-size: 11.5px;
+                            horizontal-alignment: right;
+                            vertical-alignment: center;
+                        }
+                        if i > 0: Rectangle { y: 0; height: 1px; background: Theme.separator; }
+                    }
+                }
+                HorizontalLayout {
+                    alignment: start;
+                    LinkButton { text: "Add another folder…"; clicked => { Setup.add-folder(); } }
+                }
+                if Prefs.notice != "" && Prefs.notice-bad: Text {
+                    text: Prefs.notice;
+                    color: Theme.accent;
+                    font-size: 11.5px;
+                    wrap: word-wrap;
+                }
+                Text { text: "Which files should Juno index?"; color: Theme.text; font-size: 13px; font-weight: 600; }
+                Card {
+                    VerticalLayout {
+                        padding-top: 6px;
+                        padding-bottom: 6px;
+                        spacing: 10px;
+                        Radio {
+                            checked: !Setup.only-new;
+                            text: "Everything in them";
+                            note: Setup.everything-note;
+                            clicked => { Setup.choose-only-new(false); }
+                        }
+                        Radio {
+                            checked: Setup.only-new;
+                            text: "Only new files from now on";
+                            note: "Files already there are found by name only.";
+                            clicked => { Setup.choose-only-new(true); }
+                        }
+                        if Setup.large-hint: Text {
+                            text: "Large folder: starting with new files is quicker.";
+                            color: Theme.accent;
+                            font-size: 11.5px;
+                        }
+                    }
+                }
+                Text {
+                    text: "Your files are read on this PC and never leave it.";
+                    color: Theme.secondary;
+                    font-size: 11.5px;
+                }
             }
-            Text { text: "Which files should Juno index?"; color: Theme.text; font-size: 13px; font-weight: 600; }
-            Card {
-                VerticalLayout {
-                    padding-top: 6px;
-                    padding-bottom: 6px;
+
+            // ------------------------------------- 2: search by meaning and pictures
+            if Setup.step == 1: VerticalLayout {
+                spacing: 12px;
+                alignment: start;
+                Text {
+                    text: "Find files by what they are about, and photos by what they show — not only the words in them.";
+                    color: Theme.secondary;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                }
+                if !Setup.meaning-ready: Card {
+                    SwitchRow {
+                        title: Setup.download-title;
+                        caption: "Optional: name and text search work without it.";
+                        checked: Setup.download;
+                        toggled(on) => { Setup.set-download(on); }
+                    }
+                }
+                if Setup.meaning-ready: VerticalLayout {
+                    spacing: 2px;
+                    Ready { text: "Search by meaning is ready"; }
+                    HorizontalLayout { padding-left: 26px; Text { text: "The search model is already on this PC."; color: Theme.secondary; font-size: 11.5px; } }
+                }
+                if !Setup.pictures-ready: Card {
+                    SwitchRow {
+                        title: Setup.pictures-title;
+                        caption: "Find photos and screenshots by describing them, like “dog on a beach” or “receipt from a café”. Without it, pictures are found by name and by the text in them only.";
+                        badge: "Recommended";
+                        checked: Setup.pictures;
+                        toggled(on) => { Setup.set-pictures(on); }
+                    }
+                }
+                if !Setup.pictures-ready && !Setup.pictures: Text {
+                    text: "You can download it later in Settings → Advanced → Model files.";
+                    color: Theme.secondary;
+                    font-size: 11.5px;
+                }
+                if Setup.pictures-ready: Ready { text: "Picture search is ready"; }
+                Text {
+                    text: "Downloads come from github.com and are checked against their SHA-256 before Juno uses them. They continue in the background, and from where they stopped if Juno closes.";
+                    color: Theme.tertiary;
+                    font-size: 11.5px;
+                    wrap: word-wrap;
+                }
+            }
+
+            // ---------------------------------------------------- 3: shortcut
+            if Setup.step == 2: VerticalLayout {
+                spacing: 12px;
+                alignment: start;
+                Text {
+                    text: "Press the shortcut in any app to open Juno, and again to hide it.";
+                    color: Theme.secondary;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                }
+                Rectangle { height: 14px; }
+                HorizontalLayout {
+                    alignment: center;
                     spacing: 10px;
-                    Radio {
-                        checked: !Setup.only-new;
-                        text: "Everything in them";
-                        note: Setup.everything-note;
-                        clicked => { Setup.choose-only-new(false); }
-                    }
-                    Radio {
-                        checked: Setup.only-new;
-                        text: "Only new files from now on";
-                        note: "Files already there are found by name only.";
-                        clicked => { Setup.choose-only-new(true); }
-                    }
-                    if Setup.large-hint: Text {
-                        text: "Large folder: starting with new files is quicker.";
-                        color: Theme.accent;
-                        font-size: 11.5px;
-                    }
-                }
-            }
-            Text {
-                text: "Your files are read on this PC and never leave it.";
-                color: Theme.secondary;
-                font-size: 11.5px;
-            }
-        }
-
-        // ------------------------------------- 2: search by meaning and pictures
-        if Setup.step == 1: VerticalLayout {
-            spacing: 12px;
-            alignment: start;
-            Text {
-                text: "Find files by what they are about, and photos by what they show — not only the words in them.";
-                color: Theme.secondary;
-                font-size: 13px;
-                wrap: word-wrap;
-            }
-            if !Setup.meaning-ready: Card {
-                SwitchRow {
-                    title: Setup.download-title;
-                    caption: "Optional: name and text search work without it.";
-                    checked: Setup.download;
-                    toggled(on) => { Setup.set-download(on); }
-                }
-            }
-            if Setup.meaning-ready: VerticalLayout {
-                spacing: 2px;
-                Ready { text: "Search by meaning is ready"; }
-                Text { x: 26px; text: "The search model is already on this PC."; color: Theme.secondary; font-size: 11.5px; }
-            }
-            if !Setup.pictures-ready: Card {
-                SwitchRow {
-                    title: Setup.pictures-title;
-                    caption: "Find photos and screenshots by describing them, like “dog on a beach” or “receipt from a café”. Without it, pictures are found by name and by the text in them only.";
-                    badge: "Recommended";
-                    checked: Setup.pictures;
-                    toggled(on) => { Setup.set-pictures(on); }
-                }
-            }
-            if !Setup.pictures-ready && !Setup.pictures: Text {
-                text: "You can download it later in Settings → Advanced → Model files.";
-                color: Theme.secondary;
-                font-size: 11.5px;
-            }
-            if Setup.pictures-ready: Ready { text: "Picture search is ready"; }
-            Text {
-                text: "Downloads come from github.com and are checked against their SHA-256 before Juno uses them. They continue in the background, and from where they stopped if Juno closes.";
-                color: Theme.tertiary;
-                font-size: 11.5px;
-                wrap: word-wrap;
-            }
-        }
-
-        // ---------------------------------------------------- 3: shortcut
-        if Setup.step == 2: VerticalLayout {
-            spacing: 12px;
-            alignment: start;
-            Text {
-                text: "Press the shortcut in any app to open Juno, and again to hide it.";
-                color: Theme.secondary;
-                font-size: 13px;
-                wrap: word-wrap;
-            }
-            Rectangle { height: 14px; }
-            HorizontalLayout {
-                alignment: center;
-                spacing: 10px;
-                for key in Setup.keys: Rectangle {
-                    width: max(56px, cap.preferred-width + 30px);
-                    height: 56px;
-                    border-radius: 12px;
-                    background: Setup.tried ? Theme.selection : Theme.body-light;
-                    border-width: 1px;
-                    border-color: Setup.tried ? Theme.accent : Theme.separator;
-                    drop-shadow-blur: 0;
-                    drop-shadow-offset-y: 3px;
-                    drop-shadow-color: Theme.edge;
-                    cap := Text {
-                        text: key;
-                        color: Theme.text;
-                        font-size: 17px;
-                        font-weight: 600;
+                    for key in Setup.keys: Rectangle {
+                        width: max(56px, cap.preferred-width + 30px);
+                        height: 56px;
+                        border-radius: 12px;
+                        background: Setup.tried ? Theme.selection : Theme.body-light;
+                        border-width: 1px;
+                        border-color: Setup.tried ? Theme.accent : Theme.separator;
+                        drop-shadow-blur: 0;
+                        drop-shadow-offset-y: 3px;
+                        drop-shadow-color: Theme.edge;
+                        cap := Text {
+                            text: key;
+                            color: Theme.text;
+                            font-size: 17px;
+                            font-weight: 600;
+                        }
                     }
                 }
-            }
-            Text {
-                text: Setup.tried ? "That’s it" : "Try it now";
-                color: Setup.tried ? Theme.green : Theme.secondary;
-                font-size: 12.5px;
-                font-weight: Setup.tried ? 700 : 400;
-                horizontal-alignment: center;
-            }
-            HorizontalLayout {
-                alignment: center;
-                spacing: 10px;
-                Text { text: "Change it:"; color: Theme.secondary; font-size: 12px; vertical-alignment: center; }
-                HotkeyBox { text: Prefs.hotkey; }
-            }
-            if Prefs.notice != "" && Prefs.notice-bad: Text {
-                text: Prefs.notice;
-                color: Theme.accent;
-                font-size: 11.5px;
-                horizontal-alignment: center;
-            }
-            Rectangle { height: 8px; }
-            Card {
-                SwitchRow {
-                    title: "Start Juno when I sign in";
-                    caption: "Juno waits near the clock, so the shortcut works right away";
-                    checked: Setup.start-login;
-                    toggled(on) => { Setup.set-start-login(on); }
+                Text {
+                    text: Setup.tried ? "That’s it" : "Try it now";
+                    color: Setup.tried ? Theme.green : Theme.secondary;
+                    font-size: 12.5px;
+                    font-weight: Setup.tried ? 700 : 400;
+                    horizontal-alignment: center;
+                }
+                HorizontalLayout {
+                    alignment: center;
+                    spacing: 10px;
+                    Text { text: "Change it:"; color: Theme.secondary; font-size: 12px; vertical-alignment: center; }
+                    HotkeyBox { text: Prefs.hotkey; }
+                }
+                if Prefs.notice != "" && Prefs.notice-bad: Text {
+                    text: Prefs.notice;
+                    color: Theme.accent;
+                    font-size: 11.5px;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+                Rectangle { height: 8px; }
+                Card {
+                    SwitchRow {
+                        title: "Start Juno when I sign in";
+                        caption: "Juno waits near the clock, so the shortcut works right away";
+                        checked: Setup.start-login;
+                        toggled(on) => { Setup.set-start-login(on); }
+                    }
                 }
             }
         }
@@ -394,7 +407,7 @@ export component SetupView inherits Rectangle {
                 height: 7px;
                 border-radius: 3.5px;
                 background: i == Setup.step ? Theme.accent : Theme.fill-strong;
-                animate width { duration: 180ms; }
+                animate width { duration: Prefs.reduce-motion ? 0ms : 180ms; }
             }
         }
         HorizontalLayout {

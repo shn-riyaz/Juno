@@ -14,7 +14,8 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -137,11 +138,22 @@ pub(crate) fn tls() -> ureq::tls::TlsConfig {
     TlsConfig::builder().provider(TlsProvider::NativeTls).root_certs(RootCerts::PlatformVerifier).build()
 }
 
+pub fn ensure_cloud_consent(provider: &dyn Provider, cloud_ok: &[String]) -> Result<(), AskError> {
+    if provider.cloud() && !cloud_ok.iter().any(|k| k == provider.kind()) {
+        return Err(AskError::NotConfigured(format!(
+            "Allow sending passages from your files to {} first (Settings → Ask Juno).",
+            group(provider.kind())
+        )));
+    }
+    Ok(())
+}
+
 fn agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .http_status_as_error(false)
         .timeout_connect(Some(Duration::from_secs(30)))
         .timeout_recv_response(Some(Duration::from_secs(300)))
+        .timeout_per_read(Some(Duration::from_secs(120)))
         .tls_config(tls())
         .build()
         .into()
@@ -357,13 +369,23 @@ impl Provider for Local {
             return Err(AskError::NotConfigured(state.detail));
         }
         let options: Map<String, Value> = [("temperature".to_string(), json!(self.temperature))].into_iter().collect();
-        let attempt = |fresh: bool, on_token: &mut dyn FnMut(&str)| -> Result<String, AskError> {
-            let client = self.runtime.client("answer", fresh).map_err(|e| AskError::Provider(e.to_string()))?;
-            chat_stream(&format!("{}/v1", client.base()), &self.model, messages, &bearer(client.key()), &options, on_token, cancel)
+        let mut emitted = false;
+        let attempt = |fresh: bool, emitted: &mut bool, on_token: &mut dyn FnMut(&str)| -> Result<String, (AskError, Option<Arc<runtime::Client>>)> {
+            let client = self.runtime.client("answer", fresh).map_err(|e| (AskError::Provider(e.to_string()), None))?;
+            let mut wrap = |t: &str| {
+                *emitted = true;
+                on_token(t);
+            };
+            chat_stream(&format!("{}/v1", client.base()), &self.model, messages, &bearer(client.key()), &options, &mut wrap, cancel)
+                .map_err(|e| (e, Some(client)))
         };
-        let result = match attempt(false, on_token) {
-            Err(AskError::Provider(m)) if m.starts_with("Cannot reach") => attempt(true, on_token), // the server went away: once more
-            other => other,
+        let result = match attempt(false, &mut emitted, on_token) {
+            Err((AskError::Provider(m), Some(client))) if !emitted && m.starts_with("Cannot reach") => {
+                self.runtime.record_failure("answer", &client);
+                attempt(true, &mut emitted, on_token).map_err(|(e, _)| e) // the server went away before any token: once more
+            }
+            Err((e, _)) => Err(e),
+            Ok(text) => Ok(text),
         };
         self.done();
         result
@@ -525,6 +547,55 @@ pub fn find_codex() -> Option<PathBuf> {
     newest([which("codex"), Some(env_path("APPDATA").join("npm").join("codex.cmd"))].into_iter().chain(bundled.into_iter().map(Some)))
 }
 
+#[cfg(windows)]
+struct CliJob(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl CliJob {
+    fn new(process: windows_sys::Win32::Foundation::HANDLE) -> Option<CliJob> {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::*;
+        unsafe {
+            let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if handle.is_null() {
+                return None;
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                handle,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const _,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            ) != 0;
+            if !ok || AssignProcessToJobObject(handle, process) == 0 {
+                CloseHandle(handle);
+                return None;
+            }
+            Some(CliJob(handle))
+        }
+    }
+
+    fn terminate(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+        if !self.0.is_null() {
+            unsafe {
+                TerminateJobObject(self.0, 1);
+                CloseHandle(self.0);
+            }
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for CliJob {
+    fn drop(&mut self) {
+        self.terminate();
+    }
+}
+
 /// Runs a CLI hidden in an empty folder with ``prompt`` on stdin; ``handle`` gets each JSON line. (exit code, stderr)
 fn run_cli(
     exe: &Path,
@@ -536,7 +607,7 @@ fn run_cli(
     handle: &mut dyn FnMut(Value),
 ) -> Result<(Option<i32>, String), AskError> {
     let runs = home.join("cli-runs");
-    let folder = runs.join(format!("run-{}-{}", std::process::id(), Instant::now().elapsed().as_nanos() ^ rand_suffix()));
+    let folder = runs.join(format!("run-{}-{:016x}", std::process::id(), rand_suffix()));
     std::fs::create_dir_all(&folder).map_err(|e| AskError::Provider(e.to_string()))?;
     let mut command = Command::new(exe);
     command.args(args).current_dir(&folder).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -545,6 +616,11 @@ fn run_cli(
     }
     let result = (|| {
         let mut child = runtime::hidden(&mut command).spawn().map_err(|e| AskError::Provider(format!("Could not start {}: {e}", exe.display())))?;
+        #[cfg(windows)]
+        let mut job = {
+            use std::os::windows::io::AsRawHandle;
+            CliJob::new(child.as_raw_handle() as _)
+        };
         let mut stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
         let mut stderr = child.stderr.take().unwrap();
@@ -557,38 +633,42 @@ fn run_cli(
         let writer = std::thread::spawn(move || {
             let _ = stdin.write_all(prompt.as_bytes());
         });
-        let child = Arc::new(Mutex::new(child));
-        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let watchdog = {
-            let (child, finished) = (child.clone(), finished.clone());
-            std::thread::spawn(move || {
-                let started = Instant::now();
-                while !finished.load(std::sync::atomic::Ordering::Relaxed) {
-                    if started.elapsed() > CLI_TIMEOUT {
-                        let _ = child.lock().unwrap().kill();
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(200));
+        let (tx, rx) = mpsc::channel::<String>();
+        let reader = std::thread::spawn(move || {
+            for line in BufReader::new(stdout).split(b'\n') {
+                let Ok(line) = line else { break };
+                if tx.send(String::from_utf8_lossy(&line).into_owned()).is_err() {
+                    break;
                 }
-            })
-        };
-        for line in BufReader::new(stdout).split(b'\n') {
-            if cancel() {
-                let _ = child.lock().unwrap().kill();
+            }
+        });
+        let started = Instant::now();
+        loop {
+            if cancel() || started.elapsed() > CLI_TIMEOUT {
+                #[cfg(windows)]
+                if let Some(j) = job.as_mut() {
+                    j.terminate();
+                }
+                let _ = child.kill();
                 break;
             }
-            let Ok(line) = line else { break };
-            let line = String::from_utf8_lossy(&line);
-            let line = line.trim();
-            if line.starts_with('{') {
-                if let Ok(value) = serde_json::from_str::<Value>(line) {
-                    handle(value);
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(line) => {
+                    let line = line.trim();
+                    if line.starts_with('{') {
+                        if let Ok(value) = serde_json::from_str::<Value>(line) {
+                            handle(value);
+                        }
+                    }
                 }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
-        let code = child.lock().unwrap().wait().ok().and_then(|s| s.code());
-        finished.store(true, std::sync::atomic::Ordering::Relaxed);
-        let _ = watchdog.join();
+        let code = child.wait().ok().and_then(|s| s.code());
+        #[cfg(windows)]
+        drop(job);
+        let _ = reader.join();
         let _ = writer.join();
         Ok((code, errors.join().unwrap_or_default().trim().to_string()))
     })();
@@ -638,7 +718,14 @@ impl Provider for ClaudeCode {
             None => status("missing", "Claude Code not found"),
             Some((false, _, _)) => status("signed_out", "Not signed in"),
             Some((true, plan, email)) => {
-                let plan = plan.map(|p| format!(" · {}{}", p[..1].to_uppercase(), &p[1..])).unwrap_or_default();
+                let plan = plan
+                    .filter(|p| !p.is_empty())
+                    .map(|p| {
+                        let mut chars = p.chars();
+                        let first = chars.next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
+                        format!(" · {first}{}", chars.as_str())
+                    })
+                    .unwrap_or_default();
                 status("ready", &format!("Signed in{plan}{}", email.map(|e| format!(" · {e}")).unwrap_or_default()))
             }
         }
@@ -651,7 +738,7 @@ impl Provider for ClaudeCode {
         let exe = find_claude().ok_or_else(|| {
             AskError::NotConfigured("Claude Code wasn’t found. Install the Claude desktop app, or run: npm i -g @anthropic-ai/claude-code".into())
         })?;
-        let (system, prompt) = transcript(messages);
+        let (system, mut prompt) = transcript(messages);
         let mut args: Vec<String> = [
             "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--model", &self.model, "--tools", "",
             "--strict-mcp-config", "--setting-sources", "", "--no-session-persistence",
@@ -661,8 +748,15 @@ impl Provider for ClaudeCode {
         if CLAUDE_EFFORTS.contains(&self.effort.as_str()) {
             args.extend(["--effort".into(), self.effort.clone()]);
         }
+        let is_shim = cfg!(windows)
+            && exe.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
         if !system.is_empty() {
-            args.extend(["--system-prompt".into(), system]);
+            if is_shim {
+                // CVE-2024-24576 rejects newlines in .cmd/.bat arguments: fold system prompt into stdin.
+                prompt = format!("{system}\n\n{prompt}");
+            } else {
+                args.extend(["--system-prompt".into(), system]);
+            }
         }
         let (mut parts, mut result) = (String::new(), Value::Null);
         let (code, stderr) = run_cli(&exe, &args, &prompt, &self.home, &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"], cancel, &mut |event| {
@@ -763,13 +857,24 @@ impl Provider for Codex {
         }
         args.push("-".into()); // the prompt comes from stdin
         let (mut parts, mut failure) = (String::new(), None::<String>);
+        let (mut current_id, mut current_len) = (None::<String>, 0usize);
         let (code, stderr) = run_cli(&exe, &args, &prompt, &self.home, &[], cancel, &mut |event| {
             let kind = event["type"].as_str().unwrap_or("");
             let item = &event["item"];
             if (kind == "item.completed" || kind == "item.updated") && item["type"] == "agent_message" {
                 let text = item["text"].as_str().unwrap_or("");
-                if text.starts_with(parts.as_str()) && text.len() > parts.len() {
-                    let new = text[parts.len()..].to_string();
+                let id = item["id"].as_str().map(String::from);
+                if id.is_some() && id != current_id {
+                    if !parts.is_empty() && !text.is_empty() && !parts.ends_with('\n') {
+                        parts.push_str("\n\n");
+                        on_token("\n\n");
+                    }
+                    current_id = id;
+                    current_len = 0;
+                }
+                if text.len() > current_len && text.is_char_boundary(current_len) {
+                    let new = text[current_len..].to_string();
+                    current_len = text.len();
                     parts.push_str(&new);
                     on_token(&new);
                 }

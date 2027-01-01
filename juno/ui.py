@@ -275,7 +275,9 @@ def _open_plain(path):
 
 def reveal_in_explorer(path):
     if os.name == 'nt':
-        subprocess.Popen(['explorer', '/select,', str(path)])
+        subprocess.Popen(f'explorer.exe /select,"{path}"')
+    elif sys.platform == 'darwin':
+        subprocess.Popen(['open', '-R', str(path)])
     else:
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(path).parent)))
 
@@ -3132,7 +3134,6 @@ class SettingsView(QWidget):
               None, 'Folders, search by meaning and the shortcut, step by step')
         about = page.add(label(f'{APP_NAME} {__version__}', 'caption', selectable=True))
         about.setToolTip(f'Settings in {self.win.settings.path}')
-        about.setToolTip(str(self.win.settings.path))
 
         # ---------------------------------------------------------- Folders
         page = self.page('Folders')
@@ -5236,7 +5237,7 @@ class JunoWindow(QWidget):
             dpr = self.devicePixelRatioF()
             import ctypes
             # SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW: just move the composited surface.
-            if ctypes.windll.user32.SetWindowPos(int(self.winId()), 0, native[0], native[1] - round(lift * dpr), 0, 0, 0x1 | 0x4 | 0x10 | 0x8):
+            if ctypes.windll.user32.SetWindowPos(ctypes.c_void_p(int(self.winId())), ctypes.c_void_p(0), native[0], native[1] - round(lift * dpr), 0, 0, 0x1 | 0x4 | 0x10 | 0x8):
                 return
         self.move(self.base_pos.x(), round(self.base_pos.y() - lift))
 
@@ -5248,7 +5249,7 @@ class JunoWindow(QWidget):
             import ctypes
             from ctypes import wintypes
             box = wintypes.RECT()
-            if ctypes.windll.user32.GetWindowRect(int(self.winId()), ctypes.byref(box)):
+            if ctypes.windll.user32.GetWindowRect(ctypes.c_void_p(int(self.winId())), ctypes.byref(box)):
                 return box.left, box.top
         except Exception:
             pass
@@ -5290,7 +5291,7 @@ class JunoWindow(QWidget):
         if os.name == 'nt':
             try:
                 import ctypes
-                ctypes.windll.user32.SetForegroundWindow(int(self.winId()))
+                ctypes.windll.user32.SetForegroundWindow(ctypes.c_void_p(int(self.winId())))
             except Exception:
                 pass
         # The drop-in starts once the first frame is on screen (see paintEvent): that first paint and hand-over to the
@@ -5482,8 +5483,8 @@ class JunoWindow(QWidget):
             if key == Qt.Key_Tab or key == Qt.Key_Backtab:
                 self.set_mode(SEARCH if self.mode == ASK else ASK)
                 return True
-            if ctrl and Qt.Key_1 <= key <= Qt.Key_4:
-                self.set_mode(min(key - Qt.Key_1, SETTINGS))
+            if ctrl and Qt.Key_1 <= key <= Qt.Key_3:
+                self.set_mode(key - Qt.Key_1)
                 return True
             if ctrl and key == Qt.Key_R:
                 self.start_index()
@@ -5997,7 +5998,22 @@ class JunoWindow(QWidget):
         self.toast(f'Stopped tracking {Path(folder).name}', 'green', seconds=4)
 
 # ------------------------------------------------------------------ app
-INSTANCE = 'juno-desktop-' + os.environ.get('USERNAME', 'user')
+def _instance_name():
+    import getpass
+    import hashlib
+    try:
+        user = getpass.getuser()
+    except Exception:
+        user = os.environ.get('USERNAME') or os.environ.get('USER') or 'user'
+    name = f'juno-desktop-{user}'
+    juno_home = os.environ.get('JUNO_HOME')
+    if juno_home:
+        digest = hashlib.sha256(os.path.realpath(juno_home).encode('utf-8', 'replace')).hexdigest()[:8]
+        name = f'{name}-{digest}'
+    return name
+
+
+INSTANCE = _instance_name()
 NEWLINE = b'\n'  # ends each command and reply on the instance socket
 
 

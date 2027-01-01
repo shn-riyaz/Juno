@@ -129,6 +129,10 @@ class _MacFnCommand:
         cg.CGEventGetFlags.restype = ctypes.c_uint64
         cg.CGEventGetFlags.argtypes = [ctypes.c_void_p]
         cg.CGEventTapEnable.argtypes = [ctypes.c_void_p, ctypes.c_bool]
+        if hasattr(cg, 'CGPreflightListenEventAccess'):
+            cg.CGPreflightListenEventAccess.restype = ctypes.c_bool
+        if hasattr(cg, 'CGRequestListenEventAccess'):
+            cg.CGRequestListenEventAccess.restype = ctypes.c_bool
         cf.CFMachPortCreateRunLoopSource.restype = ctypes.c_void_p
         cf.CFMachPortCreateRunLoopSource.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_long]
         cf.CFRunLoopGetMain.restype = ctypes.c_void_p
@@ -205,8 +209,7 @@ class GlobalHotkey:
         self.unregister()
         if not self._mac.register(mask, key):
             if old:
-                self._mac.register(*mac_hotkey_parts(old))
-                self.current = old
+                self.register(old)
             raise OSError('This shortcut is already in use. Choose another combination.')
         self.current = text
     def register(self, text):

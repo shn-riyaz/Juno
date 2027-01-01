@@ -8,12 +8,17 @@
 //! itself: the notice opens the release page.
 
 use std::cmp::Ordering;
+use std::fs::{File, OpenOptions};
 use std::path::Path;
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
-pub const RELEASES: &str = "https://api.github.com/repos/ScriptSage1/Juno/releases?per_page=30";
+pub const REPO: &str = "shn-riyaz/Juno";
+pub const RELEASES: &str = "https://api.github.com/repos/shn-riyaz/Juno/releases?per_page=30";
+const RELEASES_PREFIX: &str = "https://github.com/shn-riyaz/Juno/releases/";
+static STATE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 /// RELEASES, or JUNO_UPDATES_URL (for trying the notice against a local server; fetch takes only https or 127.0.0.1).
 pub fn releases_url() -> String {
@@ -70,12 +75,19 @@ pub fn newest(list: &Value) -> Option<Release> {
         .filter(|r| !r["draft"].as_bool().unwrap_or(false) && !r["prerelease"].as_bool().unwrap_or(false))
         .filter_map(|r| {
             let tag = r["tag_name"].as_str()?;
-            parse(tag)?;
+            if parse(tag)?.3.is_some() {
+                return None;
+            }
+            let url = r["html_url"]
+                .as_str()
+                .filter(|u| u.starts_with(RELEASES_PREFIX))
+                .map(String::from)
+                .unwrap_or_else(|| format!("https://github.com/{REPO}/releases/tag/{tag}"));
             Some(Release {
                 version: tag.trim().trim_start_matches(['v', 'V']).to_string(),
                 tag: tag.to_string(),
                 name: r["name"].as_str().unwrap_or(tag).to_string(),
-                url: r["html_url"].as_str().unwrap_or_default().to_string(),
+                url,
             })
         })
         .max_by(|a, b| compare(&a.version, &b.version).unwrap_or(Ordering::Equal))
@@ -85,15 +97,25 @@ fn now() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
 }
 
+fn lock_state(home: &Path) -> Option<File> {
+    let _ = std::fs::create_dir_all(home);
+    let file = OpenOptions::new().create(true).append(true).read(true).open(home.join("updates.lock")).ok()?;
+    file.lock().ok()?;
+    Some(file)
+}
+
 fn state(home: &Path) -> Value {
     std::fs::read_to_string(home.join("updates.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({}))
 }
 
 fn write_state(home: &Path, state: &Value) {
     let _ = std::fs::create_dir_all(home);
-    let temp = home.join("updates.tmp");
+    let tid = format!("{:?}", std::thread::current().id()).replace(['(', ')'], "");
+    let temp = home.join(format!("updates.{}.{tid}.tmp", std::process::id()));
     if std::fs::write(&temp, serde_json::to_string_pretty(state).unwrap_or_default()).is_ok() {
         let _ = std::fs::rename(&temp, home.join("updates.json"));
+    } else {
+        let _ = std::fs::remove_file(&temp);
     }
 }
 
@@ -115,19 +137,28 @@ pub fn fetch(url: &str) -> Result<Value, String> {
 /// A newer release to announce, or None: asks ``url`` at most once per EVERY (``force``: now), and leaves out a version
 /// already announced. The last answer is kept, so a check within the day still finds a release not yet announced.
 pub fn check(home: &Path, url: &str, force: bool) -> Result<Option<Release>, String> {
-    let mut known = state(home);
-    let due = force || now() - known["checked"].as_f64().unwrap_or(0.0) >= EVERY.as_secs_f64();
-    let release = if due {
+    let (known_initial, due) = {
+        let _held = STATE_LOCK.lock().unwrap();
+        let _lock = lock_state(home);
+        let known = state(home);
+        let due = force || now() - known["checked"].as_f64().unwrap_or(0.0) >= EVERY.as_secs_f64();
+        (known, due)
+    };
+    let (known, release) = if due {
         let found = newest(&fetch(url)?);
+        let _held = STATE_LOCK.lock().unwrap();
+        let _lock = lock_state(home);
+        let mut known = state(home);
         known["checked"] = json!(now());
         known["latest"] = match &found {
             Some(r) => json!({"version": r.version, "tag": r.tag, "name": r.name, "url": r.url}),
             None => Value::Null,
         };
         write_state(home, &known);
-        found
+        (known, found)
     } else {
-        latest(&known)
+        let release = latest(&known_initial);
+        (known_initial, release)
     };
     let notified: Vec<&str> = known["notified"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
     Ok(release.filter(|r| compare(&r.version, current()) == Some(Ordering::Greater) && !notified.contains(&r.version.as_str())))
@@ -152,6 +183,8 @@ pub fn available(home: &Path) -> Option<Release> {
 
 /// Remembers that ``version`` was announced (it is not announced again).
 pub fn mark_notified(home: &Path, version: &str) {
+    let _held = STATE_LOCK.lock().unwrap();
+    let _lock = lock_state(home);
     let mut known = state(home);
     let mut notified: Vec<Value> = known["notified"].as_array().cloned().unwrap_or_default();
     if !notified.iter().any(|v| v.as_str() == Some(version)) {
@@ -176,7 +209,7 @@ mod tests {
     }
 
     fn release(tag: &str, draft: bool, pre: bool) -> Value {
-        json!({"tag_name": tag, "name": format!("Juno {tag}"), "html_url": format!("https://github.com/x/releases/tag/{tag}"),
+        json!({"tag_name": tag, "name": format!("Juno {tag}"), "html_url": format!("https://github.com/shn-riyaz/Juno/releases/tag/{tag}"),
                "draft": draft, "prerelease": pre})
     }
 

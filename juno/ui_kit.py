@@ -489,7 +489,6 @@ SVG = {
     'sidebar': '<rect x="3.5" y="5" width="17" height="14" rx="2.5" fill="none" stroke="C" stroke-width="1.9"/><path d="M9 5.5v13" stroke="C" stroke-width="1.9"/>',
     'pencil': '<path d="M5 19l1-4L16 5l3 3L9 18Z" fill="none" stroke="C" stroke-width="2" stroke-linejoin="round"/>',
     'server': '<rect x="4" y="4" width="16" height="6.5" rx="2" fill="none" stroke="C" stroke-width="1.9"/><rect x="4" y="13.5" width="16" height="6.5" rx="2" fill="none" stroke="C" stroke-width="1.9"/><circle cx="8" cy="7.25" r="1.2" fill="C"/><circle cx="8" cy="16.75" r="1.2" fill="C"/>',
-    'check': '<path d="M5 12.5l4.5 4.5L19 7.5" fill="none" stroke="C" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>',
     'chevron_down': '<path d="M6 9l6 6 6-6" fill="none" stroke="C" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>',
     'check': '<path d="M5.5 12.5l4.2 4.2L18.5 7.5" fill="none" stroke="C" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>',
     'plus': '<path d="M12 5v14M5 12h14" stroke="C" stroke-width="2.2" stroke-linecap="round"/>',

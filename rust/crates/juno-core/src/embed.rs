@@ -83,6 +83,9 @@ impl Embedder {
     /// Vectors for (title, text) items: a batch that fails is sent one by one, and an input that is too long is cut to
     /// the first half of its characters until it is accepted.
     fn texts(&self, role: &str, items: &[(Option<&str>, String)], timeout: std::time::Duration) -> Result<Vec<Vec<f64>>, String> {
+        if items.is_empty() {
+            return Ok(vec![]);
+        }
         let prompts: Vec<String> =
             items.iter().map(|(title, text)| match title { Some(t) => document_prompt(t, text), None => query_prompt(text) }).collect();
         match self.post(role, &prompts, timeout) {

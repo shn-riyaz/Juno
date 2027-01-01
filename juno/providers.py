@@ -423,6 +423,12 @@ class CLIProvider(Provider):
         if not exe:
             raise ProviderError(self.install_hint)
         forget_status()
+        if sys.platform == 'darwin':
+            import shlex
+            command = ' '.join(shlex.quote(arg) for arg in [exe] + self.login_args)
+            script = f'tell application "Terminal"\nactivate\ndo script {json.dumps(command)}\nend tell'
+            subprocess.Popen(['osascript', '-e', script], cwd=str(self.workdir()), env=self.env())
+            return
         subprocess.Popen(['cmd', '/c', 'start', 'Sign in for Juno', '/wait', 'cmd', '/k', exe] + self.login_args, cwd=str(self.workdir()),
                          env=self.env())
 

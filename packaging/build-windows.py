@@ -1,12 +1,13 @@
-"""build-windows.py --llama DIR --ocr DIR [--out FOLDER]: the Windows release of the Rust app, as a folder and a zip.
+"""build-windows.py --llama DIR --ocr DIR [--ffmpeg PATH] [--out FOLDER]: the Windows release of the Rust app, as a folder and a zip.
 
     rust\\cargo.cmd build --release
-    python packaging\\build-windows.py --llama <llama.cpp b12318 Vulkan folder> --ocr <folder with the 3 OCR models>
+    python packaging\\build-windows.py --llama <llama.cpp b12318 Vulkan folder> --ocr <folder with the 3 OCR models> [--ffmpeg <ffmpeg.exe or folder>]
 
 The folder (dist\\Juno-<version>-win64 by default) holds:
 
     Juno.exe                  the app (rust\\target\\release\\juno.exe); Juno.exe --mcp is the server for AI tools
-    DirectML.dll              ONNX Runtime's graphics card support, for reading text in pictures
+    DirectML.dll              optional: ONNX Runtime's graphics card support, if present in the build folder
+    ffmpeg.exe                optional: copied when --ffmpeg is supplied (for video frame extraction)
     runtime\\llama\\           llama.cpp's llama-server and its DLLs (search by meaning, answers on this PC)
     ocr\\                      the OCR models (PP-OCRv6 detection and recognition, the PP-OCR direction classifier)
     Uninstall-Juno.cmd        stops Juno, removes its shortcuts, asks before deleting data, keys and the folder
@@ -39,18 +40,30 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--llama', required=True, type=Path)
     parser.add_argument('--ocr', required=True, type=Path)
+    parser.add_argument('--ffmpeg', type=Path, help='Optional path to ffmpeg.exe (or a folder containing ffmpeg.exe)')
     parser.add_argument('--out', type=Path, default=REPO / 'dist')
     args = parser.parse_args()
 
-    said = subprocess.run([str(args.llama / 'llama-server.exe'), '--version'], capture_output=True, text=True)
+    llama_exe = args.llama / 'llama-server.exe'
+    if not llama_exe.is_file():
+        sys.exit(f'{llama_exe} is missing: supply a valid llama.cpp {LLAMA_BUILD} folder')
+    said = subprocess.run([str(llama_exe), '--version'], capture_output=True, text=True)
     if LLAMA_BUILD not in said.stdout + said.stderr:
         sys.exit(f'{args.llama} is not llama.cpp {LLAMA_BUILD}: {(said.stdout + said.stderr).strip()[:200]}')
     missing = [name for name in OCR_MODELS if not (args.ocr / name).is_file()]
     if missing:
         sys.exit(f'{args.ocr} lacks {", ".join(missing)}')
-    for name in ('juno.exe', 'DirectML.dll'):
-        if not (RELEASE / name).is_file():
-            sys.exit(f'{RELEASE / name} is missing: run rust\\cargo.cmd build --release first')
+    if not (RELEASE / 'juno.exe').is_file():
+        sys.exit(f'{RELEASE / "juno.exe"} is missing: run rust\\cargo.cmd build --release first')
+
+    ffmpeg_exe = None
+    if args.ffmpeg is not None:
+        candidate = args.ffmpeg / 'ffmpeg.exe' if args.ffmpeg.is_dir() else args.ffmpeg
+        if not candidate.is_file():
+            sys.exit(f'{candidate} is missing: supply a valid path to ffmpeg.exe')
+        ffmpeg_exe = candidate
+    else:
+        print('Warning: --ffmpeg was not supplied; ffmpeg.exe will not be bundled.', file=sys.stderr)
 
     name = f'Juno-{version()}-win64'
     folder = args.out / name
@@ -59,7 +72,13 @@ def main():
     (folder / 'runtime').mkdir(parents=True)
     (folder / 'ocr').mkdir()
     shutil.copy2(RELEASE / 'juno.exe', folder / 'Juno.exe')
-    shutil.copy2(RELEASE / 'DirectML.dll', folder / 'DirectML.dll')
+    directml = RELEASE / 'DirectML.dll'
+    if directml.is_file():
+        shutil.copy2(directml, folder / 'DirectML.dll')
+    else:
+        print(f'Warning: {directml} is missing; continuing without DirectML.dll.', file=sys.stderr)
+    if ffmpeg_exe is not None:
+        shutil.copy2(ffmpeg_exe, folder / 'ffmpeg.exe')
     shutil.copytree(args.llama, folder / 'runtime' / 'llama', ignore=shutil.ignore_patterns(*LEFT_OUT))
     for model in OCR_MODELS:
         shutil.copy2(args.ocr / model, folder / 'ocr' / model)

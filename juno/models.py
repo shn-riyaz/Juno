@@ -50,7 +50,7 @@ class ModelFile:
 
 # The two EmbeddingGemma 2 files are assets of a release on Juno's GitHub repository (the user's decision, 2026-11-13).
 # Apache 2.0 according to Google's model card; use must follow the Gemma Prohibited Use Policy.
-RELEASE = 'https://github.com/ScriptSage1/Juno/releases/download/models-embeddinggemma-2/'
+RELEASE = 'https://github.com/shn-riyaz/Juno/releases/download/models-embeddinggemma-2/'
 EMBED_LICENCE = 'Apache-2.0 (Google DeepMind); Gemma Prohibited Use Policy applies'
 
 
@@ -354,9 +354,14 @@ def _engine_zip(home):
     return Path(home) / 'runtime' / BUILD['zip']
 
 
+LEFT_OUT = ('ggml-rpc.dll', 'libggml-rpc.dylib')
+
+
 def _kept(name):
     """Which files of the release zip Juno keeps: the server, its libraries and the licence files."""
     base = PurePosixPath(name).name.lower()
+    if base in LEFT_OUT:
+        return False
     return base in ('llama-server.exe', SERVER) or base.endswith(('.dll', '.dylib')) or base.startswith(('license', 'licence', 'copying'))
 
 
@@ -405,8 +410,10 @@ def _unpack_tar(archive, final, temp):
         top = tops[0] if len(tops) == 1 and not (temp / SERVER).exists() else temp
         if not (top / SERVER).is_file():
             raise DownloadError(f'The engine download has no {SERVER}')
-        for item in list(top.iterdir()):  # the release's other command-line programs are not needed
-            if item.is_file() and not item.is_symlink() and '.' not in item.name and item.name != SERVER \
+        for item in list(top.iterdir()):  # the release's other command-line programs and excluded RPC library are not needed
+            if item.name.lower() in LEFT_OUT:
+                item.unlink()
+            elif item.is_file() and not item.is_symlink() and '.' not in item.name and item.name != SERVER \
                     and not item.name.lower().startswith(('license', 'licence', 'copying')):
                 item.unlink()
         if final.exists():

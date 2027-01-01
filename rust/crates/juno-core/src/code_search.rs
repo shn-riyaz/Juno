@@ -9,7 +9,7 @@
 //! target gives no edge).
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 
 use fancy_regex::Regex as FancyRegex;
@@ -195,13 +195,21 @@ impl CallGraph {
                 insert(defs.entry(c.name().to_string()).or_default(), key.clone(), c.symbol.clone());
                 insert(by_symbol.entry(c.symbol.clone()).or_default(), key, c.symbol.clone());
                 if c.kind == "class" {
-                    classes.entry(c.name().to_lowercase().trim_start_matches('_').to_string()).or_default().push(c.symbol.clone());
+                    classes
+                        .entry(c.name().to_lowercase().trim_start_matches('_').replace('_', ""))
+                        .or_default()
+                        .push(c.symbol.clone());
                 }
             }
             let stem = Path::new(&c.path).file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
             modules.entry(stem).or_default().insert(c.path.clone());
         }
         let empty = Found::new();
+        // a call only means something in its own language
+        let family = |found: &Found, caller: &GraphChunk| -> Found {
+            let own = crate::code_syntax::family(&caller.path);
+            found.iter().filter(|(k, _)| crate::code_syntax::family(&k.0) == own).cloned().collect()
+        };
         let resolve = |caller: &GraphChunk, call: &str| -> Found {
             let (receiver, name) = match call.rsplit_once('.') {
                 Some((r, n)) => (r, n),
@@ -209,7 +217,7 @@ impl CallGraph {
             };
             let in_file = |found: &Found| -> Found { found.iter().filter(|(k, _)| k.0 == caller.path).cloned().collect() };
             if receiver.is_empty() {
-                let options = defs.get(name).unwrap_or(&empty);
+                let options = &family(defs.get(name).unwrap_or(&empty), caller);
                 let local = in_file(options);
                 return if local.len() == 1 {
                     local
@@ -230,7 +238,7 @@ impl CallGraph {
                 return if local.len() == 1 { local } else { vec![] };
             }
             if let Some(files) = modules.get(&receiver.to_lowercase()) {
-                let found: Found = by_symbol.get(name).unwrap_or(&empty).iter().filter(|(k, _)| files.contains(&k.0)).cloned().collect();
+                let found: Found = family(by_symbol.get(name).unwrap_or(&empty), caller).into_iter().filter(|(k, _)| files.contains(&k.0)).collect();
                 if found.len() == 1 {
                     return found;
                 }
@@ -238,8 +246,8 @@ impl CallGraph {
             let mut found = Found::new();
             let owner_key = receiver.to_lowercase().trim_start_matches('_').replace('_', "");
             for owner in classes.get(&owner_key).into_iter().flatten() {
-                for (k, v) in by_symbol.get(&format!("{owner}.{name}")).unwrap_or(&empty) {
-                    insert(&mut found, k.clone(), v.clone());
+                for (k, v) in family(by_symbol.get(&format!("{owner}.{name}")).unwrap_or(&empty), caller) {
+                    insert(&mut found, k, v);
                 }
             }
             if found.len() == 1 { found } else { vec![] }
@@ -288,7 +296,9 @@ pub struct CodeResult {
 pub struct CodeIndex {
     con: Connection,
     version: Option<i64>,
-    vectors: Option<(Vec<i64>, Vec<Vec<f32>>)>,
+    roots: Vec<PathBuf>,
+    /// Flat contiguous vector matrix: `(ids, flat_f32_data, dim)`.
+    vectors: Option<(Vec<i64>, Vec<f32>, usize)>,
     graph: Option<CallGraph>,
 }
 
@@ -296,11 +306,28 @@ fn like(path: &str) -> String {
     format!("%{}%", path.replace('\\', "/").replace('%', "").replace('_', "\\_"))
 }
 
+fn in_roots(path: &str, roots: &[PathBuf]) -> bool {
+    if roots.is_empty() {
+        return true;
+    }
+    let sep = if cfg!(windows) { '\\' } else { '/' };
+    let p_norm = crate::paths::normcase(path);
+    roots.iter().any(|root| {
+        let r_norm = crate::paths::normcase(&root.to_string_lossy());
+        let trimmed = r_norm.trim_end_matches(sep);
+        if trimmed.is_empty() {
+            p_norm.starts_with(sep)
+        } else {
+            p_norm == trimmed || p_norm.starts_with(&format!("{trimmed}{sep}"))
+        }
+    })
+}
+
 /// Stored paths keep Windows backslashes; the filter matches both spellings.
 const PATH_CLAUSE: &str = "REPLACE(chunks.path, '\\', '/') LIKE ? ESCAPE '\\'";
 
 impl CodeIndex {
-    /// Opens code.sqlite without ever writing to it.
+    /// Opens code.sqlite without ever writing to it (`PRAGMA query_only = true`).
     pub fn open(db: &Path) -> Result<CodeIndex, CodeIndexMissing> {
         if !db.exists() {
             return Err(CodeIndexMissing("There is no code index yet.".into()));
@@ -309,11 +336,17 @@ impl CodeIndex {
         let con = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)
             .map_err(|_| CodeIndexMissing("There is no code index yet.".into()))?;
         let _ = con.busy_timeout(std::time::Duration::from_secs(10));
+        let _ = con.pragma_update(None, "query_only", true);
         let schema: Option<String> = con.query_row("SELECT value FROM meta WHERE key='schema'", [], |r| r.get(0)).ok();
         if schema.as_deref() != Some(SCHEMA) {
             return Err(CodeIndexMissing("The code index was made by a different version of Juno.".into()));
         }
-        Ok(CodeIndex { con, version: None, vectors: None, graph: None })
+        Ok(CodeIndex { con, version: None, roots: vec![], vectors: None, graph: None })
+    }
+
+    /// Restrict `search()` results to files inside `roots` so untracked repos never leak.
+    pub fn set_roots(&mut self, roots: &[PathBuf]) {
+        self.roots = roots.iter().map(|r| crate::paths::realpath(r)).collect();
     }
 
     /// Drops the cached vectors and graph when another connection changed the file (the app re-indexed).
@@ -330,10 +363,11 @@ impl CodeIndex {
         self.fresh();
         if self.graph.is_none() {
             let mut chunks = vec![];
+            let mut loaded_ok = false;
             if let Ok(mut statement) =
                 self.con.prepare("SELECT path, start, end, symbol, kind, def_line, calls FROM chunks WHERE kind IN ('function','class')")
             {
-                let rows = statement.query_map([], |r| {
+                if let Ok(rows) = statement.query_map([], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, Option<String>>(3)?.unwrap_or_default(),
@@ -341,14 +375,20 @@ impl CodeIndex {
                         r.get::<_, Option<i64>>(5)?.unwrap_or(0),
                         r.get::<_, Option<String>>(6)?.unwrap_or_default(),
                     ))
-                });
-                for (path, symbol, kind, def_line, calls) in rows.into_iter().flatten().flatten() {
-                    // [[name, line], ...] (or plain names)
-                    let stored: Vec<Value> = serde_json::from_str(if calls.is_empty() { "[]" } else { &calls }).unwrap_or_default();
-                    let names = stored.iter().map(|x| x.get(0).unwrap_or(x).as_str().unwrap_or("").to_string()).collect();
-                    let lines = stored.iter().map(|x| if x.is_array() { x[1].as_i64().unwrap_or(0) } else { 0 }).collect();
-                    chunks.push(GraphChunk { path, symbol, kind, def_line, calls: names, call_lines: lines });
+                }) {
+                    loaded_ok = true;
+                    for row in rows.flatten() {
+                        let (path, symbol, kind, def_line, calls) = row;
+                        // [[name, line], ...] (or plain names)
+                        let stored: Vec<Value> = serde_json::from_str(if calls.is_empty() { "[]" } else { &calls }).unwrap_or_default();
+                        let names = stored.iter().map(|x| x.get(0).unwrap_or(x).as_str().unwrap_or("").to_string()).collect();
+                        let lines = stored.iter().map(|x| if x.is_array() { x[1].as_i64().unwrap_or(0) } else { 0 }).collect();
+                        chunks.push(GraphChunk { path, symbol, kind, def_line, calls: names, call_lines: lines });
+                    }
                 }
+            }
+            if !loaded_ok {
+                self.version = None; // retry on next call instead of caching an empty graph
             }
             self.graph = Some(CallGraph::build(&chunks));
         }
@@ -389,24 +429,42 @@ impl CodeIndex {
         self.fresh();
         if self.vectors.is_none() {
             let mut ids = vec![];
-            let mut rows = vec![];
+            let mut data = vec![];
+            let mut dim = 0usize;
+            let mut loaded_ok = false;
             if let Ok(mut statement) = self.con.prepare("SELECT id, vector FROM vectors ORDER BY id") {
-                for (id, blob) in statement.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))).into_iter().flatten().flatten() {
-                    ids.push(id);
-                    rows.push(blob.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect());
+                if let Ok(rows) = statement.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))) {
+                    loaded_ok = true;
+                    for (id, blob) in rows.flatten() {
+                        if blob.is_empty() || blob.len() % 4 != 0 {
+                            continue;
+                        }
+                        let row_dim = blob.len() / 4;
+                        if dim == 0 {
+                            dim = row_dim;
+                        } else if row_dim != dim {
+                            continue;
+                        }
+                        ids.push(id);
+                        data.extend(blob.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])));
+                    }
                 }
             }
-            self.vectors = Some((ids, rows));
+            if !loaded_ok {
+                self.version = None; // do not cache empty vectors on SQLite error
+                return vec![];
+            }
+            self.vectors = Some((ids, data, dim));
         }
-        let (ids, rows) = self.vectors.as_ref().unwrap();
-        if ids.is_empty() || rows[0].len() != query.len() {
+        let (ids, data, dim) = self.vectors.as_ref().unwrap();
+        if ids.is_empty() || *dim == 0 || *dim != query.len() {
             return vec![];
         }
         let allowed: Option<HashSet<i64>> =
             path.map(|p| self.ids(&format!("SELECT id FROM chunks WHERE {PATH_CLAUSE}"), &[Value::from(like(p))]).into_iter().collect());
         let mut scored: Vec<(f32, i64)> = ids
             .iter()
-            .zip(rows)
+            .zip(data.chunks_exact(*dim))
             .filter(|(id, _)| allowed.as_ref().is_none_or(|a| a.contains(id)))
             .map(|(id, row)| (row.iter().zip(query).map(|(a, b)| a * b).sum::<f32>(), *id))
             .collect();
@@ -417,7 +475,8 @@ impl CodeIndex {
     fn exact_ids(&self, query: &str, path: Option<&str>) -> Vec<i64> {
         let mut out = vec![];
         for name in named_symbols(query) {
-            let mut sql = String::from("SELECT id FROM chunks WHERE kind IN ('function','class') AND (symbol = ? OR symbol LIKE ? ESCAPE '\\')");
+            let mut sql =
+                String::from("SELECT id FROM chunks WHERE kind IN ('function','class') AND (LOWER(symbol) = LOWER(?) OR LOWER(symbol) LIKE LOWER(?) ESCAPE '\\')");
             let mut args = vec![Value::from(name.clone()), Value::from(format!("%.{}", name.replace('_', "\\_")))];
             if let Some(path) = path {
                 sql += &format!(" AND {PATH_CLAUSE}");
@@ -428,8 +487,22 @@ impl CodeIndex {
         out
     }
 
-    /// Ranked chunks. ``query_vector``: the query's EmbeddingGemma vector (None: keyword and names only).
+    /// Ranked chunks filtered by `self.roots` (if configured via `set_roots`).
+    /// ``query_vector``: the query's EmbeddingGemma vector (None: keyword and names only).
     pub fn search(&mut self, query: &str, limit: usize, query_vector: Option<&[f32]>, path: Option<&str>) -> Vec<CodeResult> {
+        let roots = self.roots.clone();
+        self.search_in_roots(query, limit, query_vector, path, &roots)
+    }
+
+    /// Ranked chunks restricted to files inside `roots` (empty slice applies no root filter).
+    pub fn search_in_roots(
+        &mut self,
+        query: &str,
+        limit: usize,
+        query_vector: Option<&[f32]>,
+        path: Option<&str>,
+        roots: &[PathBuf],
+    ) -> Vec<CodeResult> {
         let lists = [("keyword", self.keyword_ranks(query, path)), ("meaning", self.meaning_ranks(query_vector, path))];
         let mut order: Vec<i64> = vec![]; // first-seen order, as Python's dict keeps it
         let mut scores: HashMap<i64, f64> = HashMap::new();
@@ -450,21 +523,42 @@ impl CodeIndex {
             add(id, EXACT_BOOST, "name", &mut order);
         }
         order.sort_by(|a, b| scores[b].partial_cmp(&scores[a]).unwrap_or(std::cmp::Ordering::Equal)); // stable, as sorted()
+
+        // Batch-fetch matching chunks in one query instead of N+1 query_row calls.
+        let mut chunk_rows: HashMap<i64, (String, i64, i64, String, String, String, i64)> = HashMap::new();
+        for batch in order.chunks(500) {
+            let list = serde_json::to_string(batch).unwrap_or_default();
+            if let Ok(mut st) = self.con.prepare_cached(
+                "SELECT id, path, start, end, symbol, kind, text, def_line FROM chunks WHERE id IN (SELECT value FROM json_each(?1))",
+            ) {
+                if let Ok(rows) = st.query_map([&list], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        (
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, i64>(3)?,
+                            r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                            r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                            r.get::<_, Option<String>>(6)?.unwrap_or_default(),
+                            r.get::<_, Option<i64>>(7)?.unwrap_or(0),
+                        ),
+                    ))
+                }) {
+                    for (id, row) in rows.flatten() {
+                        chunk_rows.insert(id, row);
+                    }
+                }
+            }
+        }
+
         let mut results = vec![];
         let mut seen = HashSet::new();
         for id in order {
-            let row = self.con.query_row("SELECT path, start, end, symbol, kind, text, def_line FROM chunks WHERE id=?1", [id], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, Option<String>>(3)?.unwrap_or_default(),
-                    r.get::<_, Option<String>>(4)?.unwrap_or_default(),
-                    r.get::<_, Option<String>>(5)?.unwrap_or_default(),
-                    r.get::<_, Option<i64>>(6)?.unwrap_or(0),
-                ))
-            });
-            let Ok((file, start, end, symbol, kind, text, def_line)) = row else { continue };
+            let Some((file, start, end, symbol, kind, text, def_line)) = chunk_rows.get(&id).cloned() else { continue };
+            if !in_roots(&file, roots) {
+                continue;
+            }
             let key = if symbol.is_empty() { (file.clone(), start.to_string()) } else { (file.clone(), symbol.clone()) };
             let key = (key.0, key.1, symbol.is_empty());
             if !seen.insert(key) {

@@ -125,7 +125,7 @@
   /* ---------- Download: point at the newest Windows zip on GitHub Releases ----------
      The links in the HTML already work without this. GitHub's "latest" release can be a non-app release (the model
      files), so instead of /releases/latest this looks through recent releases for the newest Juno-*-win64.zip. */
-  var REPO = 'ScriptSage1/Juno';
+  var REPO = 'shn-riyaz/Juno';
   var ASSET = /^Juno-(\d+(?:\.\d+)*)-win64\.zip$/;
   /* Downloads: GitHub counts them for every file of a release (Windows and macOS, from here or from GitHub), so nothing
      about visitors is collected. A file deleted from a release takes its count with it: add it to DELETED first.

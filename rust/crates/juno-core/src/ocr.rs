@@ -63,6 +63,105 @@ pub fn missing(home: &Path) -> Option<String> {
     model_dir(home).is_none().then(|| "Reading text in pictures needs Juno's OCR models (the ocr folder beside Juno)".to_string())
 }
 
+/// Whether Windows can read text in one of the user's languages.
+pub fn windows_native_available() -> bool {
+    #[cfg(windows)]
+    {
+        windows::Media::Ocr::OcrEngine::TryCreateFromUserProfileLanguages().is_ok()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Zero-download Microsoft-signed `Windows.Media.Ocr` reader on Windows.
+pub fn windows_native_read_text(picture: &Img) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        win_ocr::read_text(picture)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = picture;
+        Err("Windows OCR is only available on Windows".into())
+    }
+}
+
+#[cfg(windows)]
+mod win_ocr {
+    use super::*;
+    use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap};
+    use windows::Media::Ocr::OcrEngine;
+    use windows::Storage::Streams::DataWriter;
+
+    pub fn read_text(picture: &Img) -> Result<String, String> {
+        if picture.c != 3 {
+            return Err("Expected a 3-channel RGB image for Windows OCR".into());
+        }
+        let expected = picture.w.checked_mul(picture.h).and_then(|n| n.checked_mul(3)).ok_or("Image dimensions overflow")?;
+        if picture.data.len() != expected {
+            return Err("Image buffer length does not match dimensions".into());
+        }
+        if picture.w == 0 || picture.h == 0 {
+            return Ok(String::new());
+        }
+
+        let engine = OcrEngine::TryCreateFromUserProfileLanguages()
+            .map_err(|e| format!("Windows OCR engine unavailable: {e}"))?;
+        let max_dim = OcrEngine::MaxImageDimension().unwrap_or(4096) as usize;
+        let scaled;
+        let img = if picture.w.max(picture.h) > max_dim && max_dim > 0 {
+            scaled = vision::thumbnail(picture, max_dim);
+            &scaled
+        } else {
+            picture
+        };
+
+        let w = i32::try_from(img.w).map_err(|_| "Image width exceeds Windows OCR limit")?;
+        let h = i32::try_from(img.h).map_err(|_| "Image height exceeds Windows OCR limit")?;
+
+        let pixel_count = img.w.checked_mul(img.h).ok_or("Image dimensions overflow")?;
+        let mut bgra = Vec::with_capacity(pixel_count.checked_mul(4).ok_or("Image dimensions overflow")?);
+        for rgb in img.data.chunks_exact(3) {
+            bgra.push(rgb[2]);
+            bgra.push(rgb[1]);
+            bgra.push(rgb[0]);
+            bgra.push(255);
+        }
+
+        let writer = DataWriter::new().map_err(|e| format!("DataWriter::new failed: {e}"))?;
+        writer.WriteBytes(&bgra).map_err(|e| format!("DataWriter::WriteBytes failed: {e}"))?;
+        let buffer = writer.DetachBuffer().map_err(|e| format!("DataWriter::DetachBuffer failed: {e}"))?;
+        let bitmap = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
+            &buffer,
+            BitmapPixelFormat::Bgra8,
+            w,
+            h,
+            BitmapAlphaMode::Premultiplied,
+        )
+        .map_err(|e| format!("SoftwareBitmap creation failed: {e}"))?;
+
+        let result = engine
+            .RecognizeAsync(&bitmap)
+            .map_err(|e| format!("Windows OCR RecognizeAsync failed: {e}"))?
+            .join()
+            .map_err(|e| format!("Windows OCR failed: {e}"))?;
+        let lines = result.Lines().map_err(|e| format!("Windows OCR Lines failed: {e}"))?;
+        let mut out = Vec::new();
+        for line in lines {
+            if let Ok(text) = line.Text() {
+                let s = text.to_string_lossy();
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_string());
+                }
+            }
+        }
+        Ok(out.join("\n"))
+    }
+}
+
 /// (engines, threads per engine) for a CPU thread budget (thread_plan in Python).
 pub fn thread_plan(budget: usize) -> (usize, usize) {
     let budget = budget.max(1);
@@ -88,6 +187,27 @@ fn round_even(x: f64) -> i64 {
     x.round_ties_even() as i64
 }
 
+const MAX_DET_PIXELS: usize = 4_000_000;
+
+/// Cap dimensions so `rh * rw <= MAX_DET_PIXELS`, keeping multiples of 32.
+fn cap_det_size(rh: i64, rw: i64) -> Option<(usize, usize)> {
+    if rh <= 0 || rw <= 0 {
+        return None;
+    }
+    let (mut h, mut w) = (rh as f64, rw as f64);
+    let area = h * w;
+    if area > MAX_DET_PIXELS as f64 {
+        let scale = (MAX_DET_PIXELS as f64 / area).sqrt();
+        h = ((h * scale) / 32.0).floor() * 32.0;
+        w = ((w * scale) / 32.0).floor() * 32.0;
+    }
+    let (ih, iw) = (h as usize, w as usize);
+    if ih == 0 || iw == 0 || ih.checked_mul(iw).is_none_or(|p| p > MAX_DET_PIXELS) {
+        return None;
+    }
+    Some((ih, iw))
+}
+
 /// The size RapidOCR scales to: ``ratio`` times each side, then each a multiple of 32.
 fn multiple_of_32(h: usize, w: usize, ratio: f64) -> (i64, i64) {
     let rh = (h as f64 * ratio) as i64;
@@ -103,8 +223,26 @@ fn environment() -> Result<&'static ort::environment::Environment, String> {
 
 /// A session on the CPU, as RapidOCR makes it for Juno: every graph optimisation, ``threads`` threads, and no memory
 /// arena (pictures come in every size; an arena keeps the largest one's memory, over a gigabyte after a few photos).
-fn session(path: &Path, threads: usize) -> Result<Session, String> {
+fn session(path: &Path, threads: usize, graphics: bool) -> Result<Session, String> {
     let fail = |e: ort::Error<_>| e.to_string();
+    #[cfg(windows)]
+    if graphics {
+        // DirectML takes any DirectX 12 card. It allows no memory pattern and no parallel runs of one session.
+        let made = Session::builder(environment()?)
+            .map_err(|e| e.to_string())?
+            .with_execution_providers([ort::ep::DirectML::default().build().error_on_failure(), ort::ep::CPU::default().build()])
+            .map_err(fail)?
+            .with_memory_pattern(false)
+            .map_err(fail)?
+            .with_parallel_execution(false)
+            .map_err(fail)?
+            .commit_from_file(path);
+        match made {
+            Ok(session) => return Ok(session),
+            Err(error) => eprintln!("text reading stays on the CPU: {error}"),
+        }
+    }
+    let _ = graphics;
     Session::builder(environment()?)
         .map_err(|e| e.to_string())?
         .with_execution_providers([ort::ep::CPU::default().with_arena_allocator(false).build()])
@@ -127,13 +265,13 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn new(dir: &Path, threads: usize) -> Result<Engine, String> {
-        let rec = session(&dir.join(REC_MODEL), threads)?;
+    pub fn new(dir: &Path, threads: usize, graphics: bool) -> Result<Engine, String> {
+        let rec = session(&dir.join(REC_MODEL), threads, graphics)?;
         let listed = rec.metadata().map_err(|e| e.to_string())?.custom("character").ok_or("The recognition model has no character list")?;
         let mut characters = vec!["blank".to_string()];
         characters.extend(crate::code_search::split_lines(&listed).into_iter().map(str::to_string));
         characters.push(" ".to_string());
-        Ok(Engine { det: session(&dir.join(DET_MODEL), threads)?, cls: session(&dir.join(CLS_MODEL), threads)?, rec, characters })
+        Ok(Engine { det: session(&dir.join(DET_MODEL), threads, graphics)?, cls: session(&dir.join(CLS_MODEL), threads, false)?, rec, characters })
     }
 
     /// The lines in an RGB picture (RapidOCR's __call__), in detection order, with corners in its coordinates;
@@ -158,8 +296,11 @@ impl Engine {
             if rh <= 0 || rw <= 0 {
                 return Err("The picture is too small to read".into());
             }
-            (ratio_h, ratio_w) = (img.h as f64 / rh as f64, img.w as f64 / rw as f64);
-            img = vision::resize_linear(&img, rw as usize, rh as usize);
+            let Some((ch, cw)) = cap_det_size(rh, rw) else {
+                return Ok(vec![]);
+            };
+            (ratio_h, ratio_w) = (img.h as f64 / ch as f64, img.w as f64 / cw as f64);
+            img = vision::resize_linear(&img, cw, ch);
         }
         // a low or very wide picture gets black bands above and below
         let mut top = 0usize;
@@ -167,6 +308,9 @@ impl Engine {
             let new_h = (((img.w as f64 / WIDTH_HEIGHT_RATIO) as usize).max(MIN_HEIGHT)) * 2;
             top = (new_h as f64 - img.h as f64).abs() as usize / 2;
             img = vision::pad_rows(&img, top, top);
+        }
+        if img.h.checked_mul(img.w).is_none_or(|p| p > MAX_DET_PIXELS) {
+            return Ok(vec![]);
         }
         let boxes = self.detect(&img)?;
         if boxes.is_empty() {
@@ -195,10 +339,9 @@ impl Engine {
         let (h, w) = (img.h, img.w);
         let ratio = if h.min(w) < DET_LIMIT { DET_LIMIT as f64 / h.min(w) as f64 } else { 1.0 };
         let (rh, rw) = multiple_of_32(h, w, ratio);
-        if rh <= 0 || rw <= 0 {
+        let Some((rh, rw)) = cap_det_size(rh, rw) else {
             return Ok(vec![]);
-        }
-        let (rh, rw) = (rh as usize, rw as usize);
+        };
         let resized = vision::resize_linear(img, rw, rh);
         let scale = (1.0f64 / 255.0) as f32;
         let mut input = vec![0f32; 3 * rh * rw];
@@ -210,8 +353,19 @@ impl Engine {
         }
         let tensor = Tensor::from_array(([1usize, 3, rh, rw], input)).map_err(|e| e.to_string())?;
         let outputs = self.det.run(ort::inputs![tensor]).map_err(|e| e.to_string())?;
+        if outputs.len() == 0 {
+            return Err("Detection model returned no outputs".into());
+        }
         let (shape, pred) = outputs[0].try_extract_tensor::<f32>().map_err(|e| e.to_string())?;
+        if shape.len() != 4 || shape[2] <= 0 || shape[3] <= 0 {
+            return Err(format!("Unexpected detection output shape: {shape:?}"));
+        }
         let (ph, pw) = (shape[2] as usize, shape[3] as usize);
+        let needed = ph.checked_mul(pw).ok_or("Detection output dimensions overflow")?;
+        if pred.len() < needed {
+            return Err(format!("Detection output too short: got {}, need {needed}", pred.len()));
+        }
+        let pred = &pred[..needed];
         let mask: Vec<u8> = pred.iter().map(|&v| (v > DET_THRESH) as u8).collect();
         let mask = vision::dilate2(&mask, pw, ph);
         let mut boxes: Vec<[[f32; 2]; 4]> = vec![];
@@ -276,7 +430,14 @@ impl Engine {
             }
             let tensor = Tensor::from_array(([batch.len(), 3, ch, cw], input)).map_err(|e| e.to_string())?;
             let outputs = self.cls.run(ort::inputs![tensor]).map_err(|e| e.to_string())?;
-            let (_, probs) = outputs[0].try_extract_tensor::<f32>().map_err(|e| e.to_string())?;
+            if outputs.len() == 0 {
+                return Err("Classifier model returned no outputs".into());
+            }
+            let (shape, probs) = outputs[0].try_extract_tensor::<f32>().map_err(|e| e.to_string())?;
+            let needed = batch.len().checked_mul(2).ok_or("Classifier output dimensions overflow")?;
+            if shape.len() < 2 || probs.len() < needed {
+                return Err(format!("Unexpected classifier output: shape={shape:?}, len={}", probs.len()));
+            }
             for (n, &i) in batch.iter().enumerate() {
                 let (p0, p180) = (probs[n * 2], probs[n * 2 + 1]);
                 if p180 > p0 && p180 > CLS_THRESH {
@@ -303,8 +464,18 @@ impl Engine {
             }
             let tensor = Tensor::from_array(([batch.len(), 3, rh, width], input)).map_err(|e| e.to_string())?;
             let outputs = self.rec.run(ort::inputs![tensor]).map_err(|e| e.to_string())?;
+            if outputs.len() == 0 {
+                return Err("Recognition model returned no outputs".into());
+            }
             let (shape, preds) = outputs[0].try_extract_tensor::<f32>().map_err(|e| e.to_string())?;
+            if shape.len() != 3 || shape[1] <= 0 || shape[2] <= 0 {
+                return Err(format!("Unexpected recognition output shape: {shape:?}"));
+            }
             let (steps, classes) = (shape[1] as usize, shape[2] as usize);
+            let needed = batch.len().checked_mul(steps).and_then(|n| n.checked_mul(classes)).ok_or("Recognition output dimensions overflow")?;
+            if preds.len() < needed {
+                return Err(format!("Recognition output too short: got {}, need {needed}", preds.len()));
+            }
             for (n, &i) in batch.iter().enumerate() {
                 let mut text = String::new();
                 let mut confs: Vec<f64> = vec![];
@@ -389,18 +560,95 @@ fn normalise_into(crop: &Img, height: usize, width: usize, out: &mut [f32]) {
 
 /// The engine pool: engines are created on first use, up to the planned number, and lent out one picture at a time.
 pub struct Ocr {
-    dir: PathBuf,
+    /// None: Windows' built-in reader
+    dir: Option<PathBuf>,
+    graphics: bool,
     engines: usize,
     threads: usize,
     idle: Mutex<(Vec<Engine>, usize)>,
     returned: Condvar,
 }
 
+struct Borrowed<'a> {
+    pool: &'a Ocr,
+    engine: Option<Engine>,
+}
+
+impl std::ops::Deref for Borrowed<'_> {
+    type Target = Engine;
+    fn deref(&self) -> &Engine {
+        self.engine.as_ref().expect("borrowed OCR engine missing")
+    }
+}
+
+impl std::ops::DerefMut for Borrowed<'_> {
+    fn deref_mut(&mut self) -> &mut Engine {
+        self.engine.as_mut().expect("borrowed OCR engine missing")
+    }
+}
+
+impl Drop for Borrowed<'_> {
+    fn drop(&mut self) {
+        if let Some(engine) = self.engine.take() {
+            self.pool.give_back(engine);
+        }
+    }
+}
+
+/// Releases a reserved engine slot if `Engine::new` fails or panics.
+struct SlotReservation<'a> {
+    pool: &'a Ocr,
+    active: bool,
+}
+
+impl Drop for SlotReservation<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.pool.idle.lock().unwrap().1 -= 1;
+            self.pool.returned.notify_one();
+        }
+    }
+}
+
 impl Ocr {
     /// A pool for a CPU thread ``budget`` (configure in Python, on the CPU).
     pub fn new(dir: PathBuf, budget: usize) -> Ocr {
         let (engines, threads) = thread_plan(budget);
-        Ocr { dir, engines, threads, idle: Mutex::new((vec![], 0)), returned: Condvar::new() }
+        Ocr { dir: Some(dir), graphics: false, engines, threads, idle: Mutex::new((vec![], 0)), returned: Condvar::new() }
+    }
+
+    /// Windows' built-in reader.
+    pub fn windows(budget: usize) -> Ocr {
+        let (engines, threads) = thread_plan(budget);
+        Ocr { dir: None, graphics: false, engines, threads, idle: Mutex::new((vec![], 0)), returned: Condvar::new() }
+    }
+
+    /// Juno's own models when they are on this PC, else (when it is allowed and Windows has a language for it)
+    /// Windows' built-in reader. The reason when there is neither.
+    pub fn for_settings(settings: &crate::settings::Settings, budget: usize) -> Result<Ocr, String> {
+        if let Some(dir) = model_dir(&settings.home) {
+            let ocr = Ocr::new(dir, budget);
+            return Ok(if settings.ocr_device == "gpu" { ocr.on_graphics_card() } else { ocr });
+        }
+        if settings.native_ocr && windows_native_available() {
+            return Ok(Ocr::windows(budget));
+        }
+        Err(missing(&settings.home).unwrap_or_default())
+    }
+
+    /// Reads on the graphics card (DirectML), one picture at a time; on the CPU where that doesn't work.
+    pub fn on_graphics_card(mut self) -> Ocr {
+        (self.graphics, self.engines) = (cfg!(windows), if cfg!(windows) { 1 } else { self.engines });
+        self
+    }
+
+    pub fn is_native(&self) -> bool {
+        self.dir.is_none()
+    }
+
+    /// For the run's summary.
+    pub fn device(&self) -> &'static str {
+        if self.is_native() { "windows" } else if self.graphics { "directml" } else { "cpu" }
     }
 
     /// How many pictures can be read at once.
@@ -408,20 +656,19 @@ impl Ocr {
         self.engines
     }
 
-    fn borrow(&self) -> Result<Engine, String> {
+    fn borrow(&self) -> Result<Borrowed<'_>, String> {
         let mut state = self.idle.lock().unwrap();
         loop {
             if let Some(engine) = state.0.pop() {
-                return Ok(engine);
+                return Ok(Borrowed { pool: self, engine: Some(engine) });
             }
             if state.1 < self.engines {
                 state.1 += 1;
                 drop(state);
-                let made = Engine::new(&self.dir, self.threads);
-                if made.is_err() {
-                    self.idle.lock().unwrap().1 -= 1;
-                }
-                return made;
+                let mut reservation = SlotReservation { pool: self, active: true };
+                let engine = Engine::new(self.dir.as_deref().ok_or("Windows' reader has no line boxes")?, self.threads, self.graphics)?;
+                reservation.active = false;
+                return Ok(Borrowed { pool: self, engine: Some(engine) });
             }
             state = self.returned.wait(state).unwrap();
         }
@@ -435,6 +682,12 @@ impl Ocr {
     /// The text in an RGB picture, as lines in reading order (read_text in Python): pieces of one line joined by
     /// spaces, left to right.
     pub fn read_text(&self, picture: &Img) -> Result<String, String> {
+        if self.is_native() {
+            if picture.w.min(picture.h) < 8 {
+                return Ok(String::new());
+            }
+            return windows_native_read_text(&vision::thumbnail(picture, MAX_SIDE));
+        }
         Ok(layout(&self.read_lines(picture)?))
     }
 
@@ -445,9 +698,7 @@ impl Ocr {
         }
         let prepared = vision::thumbnail(picture, MAX_SIDE);
         let mut engine = self.borrow()?;
-        let result = engine.read(&prepared);
-        self.give_back(engine);
-        result
+        engine.read(&prepared)
     }
 }
 

@@ -3,8 +3,8 @@
 //! few seconds through ffmpeg, near-identical frames and repeated text read once.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
@@ -88,8 +88,8 @@ fn hidden(command: &mut Command) -> &mut Command {
     command
 }
 
-/// Runs ffmpeg with ``args``, giving up after ``timeout`` (subprocess.run(..., timeout=...)): its stderr.
-fn run(ffmpeg: &Path, args: &[String], timeout: Duration) -> Result<String, String> {
+/// Runs ffmpeg with ``args``, giving up after ``timeout`` or when ``cancel`` is set: `(exit status, stderr)`.
+fn run(ffmpeg: &Path, args: &[String], timeout: Duration, cancel: Option<&AtomicBool>) -> Result<(ExitStatus, String), String> {
     let mut child = hidden(Command::new(ffmpeg).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()))
         .spawn()
         .map_err(|e| format!("Could not start ffmpeg: {e}"))?;
@@ -105,26 +105,42 @@ fn run(ffmpeg: &Path, args: &[String], timeout: Duration) -> Result<String, Stri
         text
     });
     let started = Instant::now();
-    loop {
+    let status = loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = reader.join();
+            return Err("ffmpeg cancelled".into());
+        }
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => break status,
             Ok(None) if started.elapsed() > timeout => {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = reader.join();
                 return Err("ffmpeg took too long".into());
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(e) => return Err(e.to_string()),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return Err(e.to_string());
+            }
         }
-    }
-    Ok(reader.join().unwrap_or_default())
+    };
+    Ok((status, reader.join().unwrap_or_default()))
 }
 
 /// A video's length in seconds (video_duration).
 pub fn duration(ffmpeg: &Path, path: &Path) -> Result<f64, String> {
     static DURATION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"Duration: (\d+):(\d+):(\d+(?:\.\d+)?)").unwrap());
     let args = vec!["-hide_banner".into(), "-i".into(), path.to_string_lossy().into_owned()];
-    let stderr = run(ffmpeg, &args, Duration::from_secs(60))?;
+    let (status, stderr) = run(ffmpeg, &args, Duration::from_secs(60), None)?;
+    // `ffmpeg -i <file>` without an output exits 1 normally.
+    if !status.success() && status.code() != Some(1) {
+        return Err(format!("ffmpeg failed ({status})"));
+    }
     let found = DURATION.captures(&stderr).ok_or("Not a readable video")?;
     let part = |i: usize| found[i].parse::<f64>().unwrap_or(0.0);
     Ok(part(1) * 3600.0 + part(2) * 60.0 + part(3))
@@ -135,10 +151,19 @@ struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(prefix: &str) -> Result<TempDir, String> {
-        static COUNT: AtomicUsize = AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!("{prefix}{}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed)));
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        Ok(TempDir(dir))
+        let base = std::env::temp_dir();
+        for _ in 0..64 {
+            let mut entropy = [0u8; 8];
+            getrandom::fill(&mut entropy).map_err(|e| e.to_string())?;
+            let nonce = u64::from_ne_bytes(entropy);
+            let dir = base.join(format!("{prefix}{}-{nonce:016x}", std::process::id()));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Ok(TempDir(dir)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Err("Could not create a unique temporary folder".into())
     }
 }
 
@@ -150,7 +175,7 @@ impl Drop for TempDir {
 
 /// Frames of a video, ``step`` seconds apart (the fps filter samples mid-interval), at most ``count``, scaled to
 /// ``width`` pixels wide: (frame number, picture), oldest first.
-fn frames(ffmpeg: &Path, path: &Path, step: f64, count: usize, width: usize, timeout: Duration, prefix: &str) -> Result<Vec<Img>, String> {
+fn frames(ffmpeg: &Path, path: &Path, step: f64, count: usize, width: usize, timeout: Duration, prefix: &str, cancel: Option<&AtomicBool>) -> Result<Vec<Img>, String> {
     let dir = TempDir::new(prefix)?;
     let pattern = dir.0.join(if prefix.contains("keyframes") { "k%03d.png" } else { "f%04d.png" });
     let args: Vec<String> = vec![
@@ -165,7 +190,11 @@ fn frames(ffmpeg: &Path, path: &Path, step: f64, count: usize, width: usize, tim
         count.to_string(),
         pattern.to_string_lossy().into_owned(),
     ];
-    run(ffmpeg, &args, timeout)?;
+    let (status, stderr) = run(ffmpeg, &args, timeout, cancel)?;
+    if !status.success() {
+        let detail = stderr.trim();
+        return Err(if detail.is_empty() { format!("ffmpeg failed ({status})") } else { detail.to_string() });
+    }
     let mut names: Vec<PathBuf> = std::fs::read_dir(&dir.0).map_err(|e| e.to_string())?.flatten().map(|e| e.path()).collect();
     names.sort();
     names.iter().map(|p| std::fs::read(p).map_err(|e| e.to_string()).and_then(|b| decode(&b))).collect()
@@ -213,10 +242,17 @@ pub fn picture_passages(ocr: &Ocr, path: &Path) -> Result<Vec<Passage>, String> 
 /// OCR of one frame every ``interval`` seconds (stretched so long videos stay under MAX_VIDEO_FRAMES); near-identical
 /// frames and repeated text are read once (extract.video). A cancelled read returns what it has.
 pub fn video_passages(ocr: &Ocr, ffmpeg: &Path, path: &Path, interval: f64, cancel: &AtomicBool) -> Result<Vec<Passage>, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(vec![]);
+    }
     let total = duration(ffmpeg, path)?;
     let step = interval.max(total / MAX_VIDEO_FRAMES as f64).max(1.0);
     let timeout = Duration::from_secs((total * 2.0).max(120.0) as u64);
-    let pictures = frames(ffmpeg, path, step, MAX_VIDEO_FRAMES, 1280, timeout, "juno-frames-")?;
+    let pictures = match frames(ffmpeg, path, step, MAX_VIDEO_FRAMES, 1280, timeout, "juno-frames-", Some(cancel)) {
+        Ok(pics) => pics,
+        Err(_) if cancel.load(Ordering::Relaxed) => return Ok(vec![]),
+        Err(e) => return Err(e),
+    };
     let mut passages = vec![];
     let (mut previous_thumb, mut previous_text): (Option<Img>, String) = (None, String::new());
     for (number, picture) in pictures.iter().enumerate() {
@@ -241,21 +277,68 @@ pub fn video_passages(ocr: &Ocr, ffmpeg: &Path, path: &Path, interval: f64, canc
     Ok(passages)
 }
 
-/// Up to ``count`` frames spread over a video (one ffmpeg call), ``width`` pixels wide, near-identical neighbours
-/// dropped: [(seconds, picture)] (extract.video_keyframes).
+/// Extracts one frame at `seconds` via fast input seeking (`-ss` before `-i`).
+fn seek_frame(ffmpeg: &Path, path: &Path, seconds: f64, width: usize, target: &Path, cancel: Option<&AtomicBool>) -> Result<Img, String> {
+    let _ = std::fs::remove_file(target);
+    let args: Vec<String> = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-ss".into(),
+        format!("{:.2}", seconds.max(0.0)),
+        "-i".into(),
+        path.to_string_lossy().into_owned(),
+        "-frames:v".into(),
+        "1".into(),
+        "-vf".into(),
+        format!("scale='min(iw,{width})':-2"),
+        target.to_string_lossy().into_owned(),
+    ];
+    let (status, stderr) = run(ffmpeg, &args, Duration::from_secs(20), cancel)?;
+    if !status.success() {
+        let detail = stderr.trim();
+        return Err(if detail.is_empty() { format!("ffmpeg failed ({status})") } else { detail.to_string() });
+    }
+    let bytes = std::fs::read(target).map_err(|e| e.to_string())?;
+    decode(&bytes)
+}
+
+/// Up to ``count`` frames spread over a video via fast input seeking, ``width`` pixels wide, near-identical
+/// neighbours dropped: [(seconds, picture)] (extract.video_keyframes).
 pub fn video_keyframes(ffmpeg: &Path, path: &Path, count: usize, width: usize) -> Result<Vec<(f64, Img)>, String> {
+    let count = count.max(1);
     let length = duration(ffmpeg, path)?;
-    let step = (length / count.max(1) as f64).max(0.04);
-    let timeout = Duration::from_secs((length as u64).max(120));
+    let dir = TempDir::new("juno-keyframes-")?;
+    let target = dir.0.join("frame.png");
     let mut found = vec![];
     let mut previous: Option<Img> = None;
-    for (number, picture) in frames(ffmpeg, path, step, count, width, timeout, "juno-keyframes-")?.into_iter().enumerate() {
-        let small = thumb(&picture);
-        if same_picture(&small, previous.as_ref()) {
-            continue;
+    let mut last_err = None;
+    let step = length / count as f64;
+    for i in 0..count {
+        let seconds = if length <= 0.0 {
+            0.0
+        } else {
+            ((i as f64 * step) + step / 2.0).min((length - 0.1).max(0.0))
+        };
+        match seek_frame(ffmpeg, path, seconds, width, &target, None) {
+            Ok(picture) => {
+                let small = thumb(&picture);
+                if same_picture(&small, previous.as_ref()) {
+                    continue;
+                }
+                previous = Some(small);
+                found.push((round1(seconds), picture));
+            }
+            Err(e) => last_err = Some(e),
         }
-        previous = Some(small);
-        found.push((round1((number as f64 * step + step / 2.0).min(length)), picture));
+        if length <= 0.0 {
+            break;
+        }
+    }
+    if found.is_empty() {
+        if let Some(err) = last_err {
+            return Err(err);
+        }
     }
     Ok(found)
 }
@@ -264,37 +347,43 @@ pub fn video_keyframes(ffmpeg: &Path, path: &Path, count: usize, width: usize) -
 fn frame_at(ffmpeg: &Path, path: &Path, seconds: f64, width: usize) -> Result<Img, String> {
     let dir = TempDir::new("juno-preview-")?;
     let target = dir.0.join("frame.png");
+    let mut last_err = None;
     for start in [seconds.max(0.0), 0.0] {
-        let args: Vec<String> = vec![
-            "-hide_banner".into(),
-            "-loglevel".into(),
-            "error".into(),
-            "-ss".into(),
-            format!("{start:.2}"),
-            "-i".into(),
-            path.to_string_lossy().into_owned(),
-            "-vf".into(),
-            format!("scale='min(iw,{width})':-2"),
-            "-frames:v".into(),
-            "1".into(),
-            target.to_string_lossy().into_owned(),
-        ];
-        run(ffmpeg, &args, Duration::from_secs(20))?;
-        if let Ok(bytes) = std::fs::read(&target) {
-            return decode(&bytes);
+        match seek_frame(ffmpeg, path, start, width, &target, None) {
+            Ok(img) => return Ok(img),
+            Err(e) => last_err = Some(e),
         }
     }
-    Err("No frame could be read from this video".into())
+    Err(last_err.unwrap_or_else(|| "No frame could be read from this video".into()))
+}
+
+fn shell_thumb_img(path: &Path, max_side: usize) -> Option<Img> {
+    let (w, h, rgb) = crate::win_native::shell_thumbnail(path, max_side.clamp(16, 1024) as u32)?;
+    if w == 0 || h == 0 || rgb.len() != w * h * 3 {
+        return None;
+    }
+    Some(Img::from_raw(w, h, 3, rgb))
 }
 
 /// What the panel's preview shows of a file: the picture, or a video's frame at ``seconds``. Shrunk to fit ``width`` x
-/// ``height`` pixels, never enlarged.
+/// ``height`` pixels, never enlarged. Falls back to Windows Shell thumbnails when ffmpeg is missing for a video or
+/// when an image format cannot be decoded directly.
 pub fn preview(home: &Path, path: &Path, seconds: f64, width: usize, height: usize) -> Result<Img, String> {
     let suffix = crate::extract::suffix(&path.to_string_lossy());
+    let max_side = width.max(height);
     let picture = if crate::extract::VIDEO_SUFFIXES.contains(&suffix.as_str()) {
-        frame_at(&ffmpeg(home).ok_or("Reading videos needs ffmpeg")?, path, seconds, width)?
+        match ffmpeg(home) {
+            Some(ff) => match frame_at(&ff, path, seconds, width) {
+                Ok(img) => img,
+                Err(e) => shell_thumb_img(path, max_side).ok_or(e)?,
+            },
+            None => shell_thumb_img(path, max_side).ok_or_else(|| "Reading videos needs ffmpeg".to_string())?,
+        }
     } else {
-        open_picture(path)?
+        match open_picture(path) {
+            Ok(img) => img,
+            Err(e) => shell_thumb_img(path, max_side).ok_or(e)?,
+        }
     };
     let scale = (width as f64 / picture.w as f64).min(height as f64 / picture.h as f64);
     if scale >= 1.0 {
@@ -312,6 +401,10 @@ pub fn picture_frames(home: &Path, path: &str, pages: &[i64], side: usize) -> Re
     let loc = |v: Value| v.as_object().cloned().unwrap_or_default();
     let s = suffix(path);
     if VIDEO_SUFFIXES.contains(&s.as_str()) {
+        let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        if size > MAX_VIDEO_BYTES {
+            return Err("Video larger than 4 GB".into());
+        }
         let program = ffmpeg(home).ok_or("Reading videos needs ffmpeg")?;
         let frames = video_keyframes(&program, Path::new(path), 8, side)?;
         return Ok(frames.into_iter().map(|(seconds, p)| (loc(json!({"visual": true, "seconds": seconds})), p)).collect());

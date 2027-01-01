@@ -4,8 +4,8 @@
 //!
 //! Runs are automatic ones (Python's background runs): a quarter of the CPUs, and on battery only names and text,
 //! with another try each minute until mains power is back. One run at a time: a change during a run brings
-//! another run right after it. The footer and Settings → Folders say what the run is doing, a notification says what it
-//! indexed, and each run's summary goes to logs\juno-app.log.
+//! another run right after it. Supports EcoQoS background priority, fullscreen/game auto-pause, panic-safe busy
+//! guard, and manual Rescan / Rebuild (`force`).
 
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,9 +15,11 @@ use std::time::{Duration, Instant};
 use juno_core::embed::Embedder;
 use juno_core::indexer::on_battery;
 use juno_core::runtime::Runtime;
+use juno_core::win_native;
 use juno_core::{Progress, Settings, Summary};
 
 const BATTERY_RETRY: Duration = Duration::from_secs(60);
+const BUSY_RETRY: Duration = Duration::from_secs(60);
 
 /// What the app hears from a run.
 pub enum Report {
@@ -51,8 +53,11 @@ pub struct Indexing {
     runtime: Arc<Runtime>,
     busy: AtomicBool,
     pending: AtomicBool,
+    pending_force: AtomicBool,
+    pending_background: AtomicBool,
     cancel: AtomicBool,
     retrying: AtomicBool,
+    busy_waiting: AtomicBool,
     report: Reporter,
 }
 
@@ -110,7 +115,8 @@ fn notice(summary: &Summary) -> Option<(String, String)> {
     };
     let ready = if count == 1 { "is" } else { "are" };
     let text = if summary.paused.is_some() {
-        format!("{files} {ready} ready to search by name and text. The rest waits for mains power.")
+        let until = if summary.paused.as_deref() == Some("battery") { "for mains power" } else { "until you are done" };
+        format!("{files} {ready} ready to search by name and text. The rest waits {until}.")
     } else {
         format!("{files} {ready} ready to search.")
     };
@@ -122,10 +128,49 @@ fn outcome(result: &Result<Summary, String>, notify: bool) -> Outcome {
     let notice = |summary| if notify { notice(summary) } else { None };
     match result {
         Ok(summary) if summary.paused.is_some() => {
-            Outcome { state: "On battery: names and text are searchable, the rest waits for mains power".into(), notice: notice(summary) }
+            let state = if summary.paused.as_deref() == Some("battery") {
+                "On battery: names and text are searchable, the rest waits for mains power"
+            } else {
+                "Paused while you are in a full-screen app or a call: names and text are searchable"
+            };
+            Outcome { state: state.into(), notice: notice(summary) }
         }
         Ok(summary) => Outcome { state: format!("Up to date · checked at {}", chrono::Local::now().format("%H:%M")), notice: notice(summary) },
         Err(error) => Outcome { state: format!("Indexing failed: {error}"), notice: None },
+    }
+}
+
+struct BusyGuard {
+    me: Arc<Indexing>,
+}
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        self.me.busy.store(false, Ordering::SeqCst);
+        if self.me.pending.swap(false, Ordering::SeqCst) && !self.me.cancel.load(Ordering::Relaxed) {
+            let force = self.me.pending_force.swap(false, Ordering::SeqCst);
+            let background = self.me.pending_background.swap(true, Ordering::SeqCst);
+            self.me.kick(background, force);
+        }
+    }
+}
+
+struct ThreadBgGuard(bool);
+
+impl ThreadBgGuard {
+    fn new(on: bool) -> Self {
+        if on {
+            win_native::set_thread_background(true);
+        }
+        Self(on)
+    }
+}
+
+impl Drop for ThreadBgGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            win_native::set_thread_background(false);
+        }
     }
 }
 
@@ -136,29 +181,69 @@ impl Indexing {
             runtime,
             busy: AtomicBool::new(false),
             pending: AtomicBool::new(false),
+            pending_force: AtomicBool::new(false),
+            pending_background: AtomicBool::new(true),
             cancel: AtomicBool::new(false),
             retrying: AtomicBool::new(false),
+            busy_waiting: AtomicBool::new(false),
             report,
         })
     }
 
-    /// Starts an automatic run, or asks for one right after the current run.
+    /// Starts an automatic background run, or queues one right after the current run.
     pub fn start(self: &Arc<Self>) {
+        self.kick(true, false);
+    }
+
+    /// The catch-up when Juno starts: nothing to do when the drives' change journals say so.
+    pub fn catch_up(self: &Arc<Self>) {
+        let me = self.clone();
+        let _ = std::thread::Builder::new().name("catch-up".into()).spawn(move || {
+            let settings = Settings::load(&me.home);
+            let embedder = Embedder::from_settings(&settings, me.runtime.clone()).filter(|e| e.available().is_none());
+            let started = Instant::now();
+            if juno_core::indexer::nothing_changed(&settings, embedder.as_ref()) {
+                me.log(&format!("Nothing changed since the last run (change journal, {} ms)", started.elapsed().as_millis()));
+                (me.report)(Report::Done(Outcome { state: format!("Up to date · checked at {}", chrono::Local::now().format("%H:%M")), notice: None }));
+            } else {
+                me.start();
+            }
+        });
+    }
+
+    /// Starts an explicit user-triggered rescan (foreground priority; when `force` is true, rebuilds document text & vectors).
+    pub fn rescan(self: &Arc<Self>, force: bool) {
+        self.kick(false, force);
+    }
+
+    fn kick(self: &Arc<Self>, background: bool, force: bool) {
         // with no folder left, a run still empties the index of the last one removed
         let settings = Settings::load(&self.home);
         if (settings.tracked_folders.is_empty() && !settings.db_path().exists()) || self.cancel.load(Ordering::Relaxed) {
             return;
         }
         if self.busy.swap(true, Ordering::SeqCst) {
-            self.pending.store(true, Ordering::SeqCst); // picked up right after the current run
+            if force {
+                self.pending_force.store(true, Ordering::SeqCst);
+            }
+            if !background {
+                self.pending_background.store(false, Ordering::SeqCst);
+            }
+            self.pending.store(true, Ordering::SeqCst);
             return;
         }
         let me = self.clone();
         let spawned = std::thread::Builder::new().name("indexing".into()).spawn(move || {
-            me.run();
-            me.busy.store(false, Ordering::SeqCst);
-            if me.pending.swap(false, Ordering::SeqCst) {
-                me.start();
+            let _guard = BusyGuard { me: me.clone() };
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                me.run(background, force);
+            }));
+            if panicked.is_err() {
+                me.log("Indexing panicked unexpectedly");
+                (me.report)(Report::Done(Outcome {
+                    state: "Indexing stopped unexpectedly — try Rescan".into(),
+                    notice: None,
+                }));
             }
         });
         if spawned.is_err() {
@@ -171,14 +256,24 @@ impl Indexing {
         self.cancel.store(true, Ordering::SeqCst);
     }
 
-    fn run(self: &Arc<Self>) {
-        // without the engine or the search model, keyword search still works; meaning catches up on a later run
+    fn run(self: &Arc<Self>, background: bool, force: bool) {
         let settings = Settings::load(&self.home);
+        if background && settings.game_auto_pause && !force {
+            if let Some(reason) = win_native::user_busy_reason() {
+                let msg = format!("Paused while in {reason} mode · retrying shortly");
+                self.log(&format!("Indexing deferred: user busy ({reason})"));
+                (self.report)(Report::Done(Outcome { state: msg, notice: None }));
+                self.retry_when_free();
+                return;
+            }
+        }
+        let _bg = ThreadBgGuard::new(background && settings.eco_qos);
+        // without the engine or the search model, keyword search still works; meaning catches up on a later run
         let embedder = Embedder::from_settings(&settings, self.runtime.clone()).filter(|e| e.available().is_none());
         let (mut shown, mut phase, mut reached) = (Instant::now(), "scanning", None);
         let working = |label, count, fraction| (self.report)(Report::Working(Working { label, count, fraction }));
         working(phase_label("scanning"), String::new(), None);
-        let result = juno_core::update_with(
+        let result = juno_core::indexer::update_full(
             &settings,
             embedder.as_ref(),
             &self.cancel,
@@ -194,7 +289,8 @@ impl Indexing {
                     working(phase_label(p.phase), count, reached);
                 }
             },
-            true,
+            background,
+            force,
         );
         self.log(&match &result {
             Ok(summary) => format!("Indexed: {}", serde_json::to_string(summary).unwrap_or_default()),
@@ -202,12 +298,14 @@ impl Indexing {
         });
         // read now, not when the run started: the switch counts from the moment it is flipped
         (self.report)(Report::Done(outcome(&result, Settings::load(&self.home).index_notifications)));
-        if result.is_ok_and(|summary| summary.paused.as_deref() == Some("battery")) {
-            self.retry_on_mains();
+        match result.ok().and_then(|summary| summary.paused).as_deref() {
+            Some("battery") => self.retry_on_mains(),
+            Some(_) => self.retry_when_free(),
+            None => {}
         }
     }
 
-    /// While paused on battery: look every minute, and run again once the PC is on mains power.
+    /// While paused on battery: check every minute, and resume immediately when mains returns OR `index_on_battery` is turned on.
     fn retry_on_mains(self: &Arc<Self>) {
         if self.retrying.swap(true, Ordering::SeqCst) {
             return;
@@ -216,12 +314,32 @@ impl Indexing {
         let _ = std::thread::Builder::new().name("battery wait".into()).spawn(move || {
             while !me.cancel.load(Ordering::Relaxed) {
                 std::thread::sleep(BATTERY_RETRY);
-                if !on_battery() {
+                if !on_battery() || Settings::load(&me.home).index_on_battery {
                     me.retrying.store(false, Ordering::SeqCst);
                     me.start();
                     return;
                 }
             }
+            me.retrying.store(false, Ordering::SeqCst);
+        });
+    }
+
+    /// While deferred because of fullscreen game/presentation/busy app: retry after 60 s.
+    fn retry_when_free(self: &Arc<Self>) {
+        if self.busy_waiting.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let me = self.clone();
+        let _ = std::thread::Builder::new().name("busy wait".into()).spawn(move || {
+            while !me.cancel.load(Ordering::Relaxed) {
+                std::thread::sleep(BUSY_RETRY);
+                if !Settings::load(&me.home).game_auto_pause || win_native::user_busy_reason().is_none() {
+                    me.busy_waiting.store(false, Ordering::SeqCst);
+                    me.start();
+                    return;
+                }
+            }
+            me.busy_waiting.store(false, Ordering::SeqCst);
         });
     }
 
@@ -252,7 +370,6 @@ mod tests {
         assert_eq!(text(&summary(12, &["/a.txt", "/b.txt", "/c.txt"])), ("Indexed 12 files".into(), "a.txt, b.txt and 10 more are ready to search.".into()));
         let paused = Summary { paused: Some("battery".into()), ..summary(1, &["/a.txt"]) };
         assert!(text(&paused).1.ends_with("The rest waits for mains power."));
-        // Windows takes at most 255 characters of text
         let long = format!("/{}.txt", "x".repeat(250));
         assert!(text(&Summary { paused: Some("battery".into()), ..summary(9, &[&long, &long, &long]) }).1.encode_utf16().count() < 256);
     }
@@ -264,7 +381,6 @@ mod tests {
         let quiet = outcome(&run, false);
         assert_eq!(quiet.notice, None);
         assert!(quiet.state.starts_with("Up to date"));
-        // on unless settings.json says otherwise (a file from before the switch has no such key)
         let home = std::env::temp_dir().join(format!("juno-notify-{}", std::process::id()));
         assert!(Settings::load(&home).index_notifications);
         let off = serde_json::json!({"index_notifications": false});
@@ -286,7 +402,7 @@ mod tests {
         let mut last = 0.0;
         for (phase, done, total) in [
             ("indexing", 20, 40), ("indexing", 40, 40), ("embedding", 0, 900), ("embedding", 900, 900), ("reading pictures", 3, 4),
-            ("reading pictures", 1, 50), // the passages OCR found, counted again under the same step
+            ("reading pictures", 1, 50),
             ("embedding pictures", 4, 4), ("reading code", 0, 9), ("learning code", 5, 10), ("learning code", 10, 10),
         ] {
             let now = at(phase, done, total).unwrap();

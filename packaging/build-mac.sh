@@ -105,9 +105,24 @@ exit 1
 LAUNCHER
   chmod +x "$app/Contents/MacOS/Juno"
 
-  # Ad-hoc signature: Apple Silicon refuses to run code that has none. It is not a developer identity, so Gatekeeper
-  # still asks once on a downloaded copy (see the README).
-  codesign --force --deep -s - "$app"
+  # Ad-hoc signature, bottom-up (avoiding deprecated codesign --deep): Apple Silicon refuses to run unsigned code.
+  # It is not a developer identity, so Gatekeeper still asks once on a downloaded copy (see the README).
+  while IFS= read -r -d '' item; do
+    if [ -L "$item" ]; then continue; fi
+    case "$item" in
+      *.dylib|*.so)
+        codesign --force -s - "$item" ;;
+      *)
+        if [ -f "$item" ] && file -b "$item" | grep -q 'Mach-O'; then
+          codesign --force -s - "$item"
+        fi ;;
+    esac
+  done < <(find "$app/Contents/Resources" -depth -type f -print0)
+  while IFS= read -r -d '' bundle; do
+    codesign --force -s - "$bundle"
+  done < <(find "$app/Contents/Resources" -depth \( -name '*.framework' -o -name '*.app' \) -type d -print0)
+  codesign --force -s - "$app/Contents/MacOS/Juno"
+  codesign --force -s - "$app"
   codesign --verify --deep --strict "$app"
 
   local name="Juno-$version-macos-universal" stage="$OUT/dmg-stage"
@@ -129,7 +144,7 @@ LAUNCHER
 #!/bin/bash
 # Installs Juno from the newest Juno-*-macos-universal.zip next to this file. To update, put the new zip here and run it again.
 cd "$(dirname "$0")"
-zip="$(ls -t Juno-*-macos-universal.zip 2>/dev/null | head -n 1)"
+zip="$(ls -t Juno-*-macos-universal.zip 2>/dev/null | sed -n '1p')"
 if [ -z "$zip" ]; then echo "No Juno-*-macos-universal.zip next to this file."; read -r -p "Press Return to close." _; exit 1; fi
 xattr -cr . 2>/dev/null
 bash ./install.sh "$zip"

@@ -8,19 +8,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use juno_core::index::canonical;
 use juno_core::models::{self, State};
+use juno_core::paths;
 use juno_core::settings::{save_changes, stored};
+use juno_core::Settings;
 use serde_json::{json, Map, Value};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::{settings_ui, Panel, Prefs, Setup, SetupFolder};
 
-/// Step 1's rows, in this order, and those ticked at first (SETUP_FOLDERS, SETUP_TICKED).
 const SETUP_FOLDERS: [&str; 4] = ["Documents", "Desktop", "Downloads", "Pictures"];
 const SETUP_TICKED: [&str; 2] = ["Documents", "Desktop"];
 const STEPS: [&str; 3] = ["What should Juno search?", "Search by meaning and pictures", "Open Juno from anywhere"];
 const PICTURE_MODEL: &str = "embed-pictures";
-/// A rough indexing rate for "About N minutes" (labelled "about"), shown above ESTIMATE_ABOVE files; above
-/// LARGE_FOLDER, the chooser suggests starting with new files.
 const FILES_PER_MINUTE: usize = 1250;
 const ESTIMATE_ABOVE: usize = 2000;
 const LARGE_FOLDER: usize = 20000;
@@ -38,7 +37,6 @@ struct State_ {
     showing: bool,
     step: usize,
     rows: Vec<Row>,
-    /// counts from an earlier showing of setup are dropped
     generation: u64,
     only_new: bool,
     needs: Vec<&'static str>,
@@ -62,7 +60,6 @@ pub fn showing() -> bool {
     SETUP.with_borrow(|s| s.showing)
 }
 
-/// Snapshots: put setup away between pictures, saving nothing.
 pub fn put_away(ui: &Panel) {
     SETUP.with_borrow_mut(|s| s.showing = false);
     ui.set_in_setup(false);
@@ -73,18 +70,17 @@ fn now() -> f64 {
 }
 
 fn tracked_folders(home: &Path) -> Vec<PathBuf> {
-    stored(home).get("tracked_folders").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(PathBuf::from).collect()).unwrap_or_default()
+    stored(home)
+        .get("tracked_folders")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(PathBuf::from).collect())
+        .unwrap_or_default()
 }
 
-/// ``inner`` is ``outer`` or inside it (paths.is_within).
 fn within(inner: &Path, outer: &Path) -> bool {
-    let (inner, outer) = (canonical(&inner.to_string_lossy()), canonical(&outer.to_string_lossy()));
-    let outer = outer.trim_end_matches(['\\', '/']);
-    inner == outer || inner.starts_with(&format!("{outer}\\")) || inner.starts_with(&format!("{outer}/"))
+    paths::is_within(outer, inner)
 }
 
-/// At start: a first run (setup not done, no folder tracked) opens in setup; a Juno that already tracks folders is
-/// marked as set up, silently. True when setup shows.
 pub fn start_if_needed(ui: &Panel) -> bool {
     let home = home();
     let s = stored(&home);
@@ -102,7 +98,6 @@ pub fn start_if_needed(ui: &Panel) -> bool {
     true
 }
 
-/// Shows setup from its first step (at the first run, or Settings → Run setup again).
 pub fn start(ui: &Panel) {
     let home = home();
     let tracked = tracked_folders(&home);
@@ -144,6 +139,7 @@ pub fn start(ui: &Panel) {
         };
         st.generation
     });
+    settings_ui::notice(ui, "", false);
     let untracked: Vec<(usize, PathBuf)> = SETUP.with_borrow(|st| st.rows.iter().enumerate().filter(|(_, r)| !r.tracked).map(|(i, r)| (i, r.folder.clone())).collect());
     for (i, folder) in untracked {
         count_later(ui, generation, i, folder);
@@ -154,7 +150,6 @@ pub fn start(ui: &Panel) {
     render(ui);
 }
 
-/// Counts ``folder``'s files on a thread of its own, for row ``i`` of this showing of setup.
 fn count_later(ui: &Panel, generation: u64, i: usize, folder: PathBuf) {
     let weak = ui.as_weak();
     let _ = std::thread::Builder::new().name("count files".into()).spawn(move || {
@@ -188,7 +183,6 @@ fn files_text(count: usize) -> String {
     format!("{grouped} file{}", if count == 1 { "" } else { "s" })
 }
 
-/// 'About 10 minutes' for indexing ``count`` files in full (estimate_text).
 fn estimate_text(count: usize) -> String {
     let minutes = ((count as f64 / FILES_PER_MINUTE as f64).round() as usize).max(1);
     if minutes >= 90 {
@@ -198,7 +192,6 @@ fn estimate_text(count: usize) -> String {
     format!("About {minutes} minute{}", if minutes == 1 { "" } else { "s" })
 }
 
-/// The "Everything in them" note for ``count`` files (None while counting) and whether to suggest new files only.
 fn everything_note(count: Option<usize>) -> (String, bool) {
     let mut text = match count {
         None => "All files become searchable.".to_string(),
@@ -211,12 +204,10 @@ fn everything_note(count: Option<usize>) -> (String, bool) {
     (text, count.is_some_and(|n| n > LARGE_FOLDER))
 }
 
-/// The keycaps of 'Ctrl+Alt+L'.
 fn keys(hotkey: &str) -> Vec<SharedString> {
     hotkey.split('+').map(|k| SharedString::from(k.trim())).filter(|k| !k.is_empty()).collect()
 }
 
-/// Shows the current step from the state.
 pub fn render(ui: &Panel) {
     if !showing() {
         return;
@@ -239,7 +230,11 @@ pub fn render(ui: &Panel) {
             .collect();
         setup.set_folders(ModelRc::new(VecModel::from(folders)));
         let chosen: Vec<&Row> = st.rows.iter().filter(|r| r.ticked && !r.tracked).collect();
-        let count = if chosen.iter().all(|r| r.count.is_some()) && !chosen.is_empty() { Some(chosen.iter().filter_map(|r| r.count).sum()) } else { None };
+        let count = if chosen.iter().all(|r| r.count.is_some()) && !chosen.is_empty() {
+            Some(chosen.iter().filter_map(|r| r.count).sum())
+        } else {
+            None
+        };
         let (note, large) = everything_note(count);
         setup.set_everything_note(note.into());
         setup.set_large_hint(large);
@@ -255,7 +250,12 @@ pub fn render(ui: &Panel) {
         setup.set_pictures_title(format!("Download the picture search model ({}, once)", models::mb(picture_size)).into());
         setup.set_pictures(st.pictures);
 
-        let hotkey = stored(&home).get("hotkey").and_then(Value::as_str).filter(|h| !h.is_empty()).map(String::from).unwrap_or_else(|| settings_ui::DEFAULT_HOTKEY.into());
+        let hotkey = stored(&home)
+            .get("hotkey")
+            .and_then(Value::as_str)
+            .filter(|h| !h.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| settings_ui::DEFAULT_HOTKEY.into());
         setup.set_keys(ModelRc::new(VecModel::from(keys(&hotkey))));
         ui.global::<Prefs>().set_hotkey(hotkey.into());
         setup.set_tried(st.tried);
@@ -270,13 +270,10 @@ pub fn render(ui: &Panel) {
             .into(),
         );
     });
-    let hints = match SETUP.with_borrow(|st| st.step) {
-        _ => vec![crate::hint("↵", true, "Continue"), crate::hint("Esc", false, "Finish later")],
-    };
+    let hints = vec![crate::hint("↵", true, "Continue"), crate::hint("Esc", false, "Finish later")];
     ui.set_hints(ModelRc::new(VecModel::from(hints)));
 }
 
-/// Wires Setup's callbacks (once, at start).
 pub fn install(ui: &Panel) {
     let setup = ui.global::<Setup>();
     let weak = ui.as_weak();
@@ -290,6 +287,7 @@ pub fn install(ui: &Panel) {
     };
     setup.on_forward(with(Box::new(forward)));
     setup.on_back(with(Box::new(|ui| {
+        settings_ui::notice(ui, "", false);
         SETUP.with_borrow_mut(|st| st.step = st.step.saturating_sub(1));
         render(ui);
     })));
@@ -327,7 +325,7 @@ pub fn install(ui: &Panel) {
             SETUP.with_borrow_mut(|st| {
                 st.download = on;
                 if !on {
-                    st.pictures = false; // pictures need search by meaning
+                    st.pictures = false;
                 }
             });
             if let Some(ui) = weak.upgrade() {
@@ -364,14 +362,23 @@ fn add_folder(ui: &Panel) {
     crate::dialogs::pick_folder(ui, "Choose a folder for Juno to search", |ui, folder| {
         let folder = dunce::canonicalize(&folder).unwrap_or(folder);
         let home = home();
-        // the checks Settings makes when a folder is added
+        if let Some(reason) = paths::forbidden_reason(&folder, Some(&home)) {
+            settings_ui::notice(ui, &reason, true);
+            return;
+        }
+        let chats_dir = Settings::load(&home).chats_dir();
+        if let Some(reason) = paths::chats_overlap_reason(&folder, &chats_dir) {
+            settings_ui::notice(ui, &reason, true);
+            return;
+        }
         for tracked in tracked_folders(&home) {
             if within(&folder, &tracked) || within(&tracked, &folder) {
                 let name = tracked.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                ui.global::<Prefs>().set_notice(format!("Juno already tracks {name}, which overlaps this folder").into());
+                settings_ui::notice(ui, &format!("Juno already tracks {name}, which overlaps this folder"), true);
                 return;
             }
         }
+        settings_ui::notice(ui, "", false);
         let added = SETUP.with_borrow_mut(|st| {
             if let Some(row) = st.rows.iter_mut().find(|r| canonical(&r.folder.to_string_lossy()) == canonical(&folder.to_string_lossy())) {
                 row.ticked = true;
@@ -392,7 +399,10 @@ fn forward(ui: &Panel) {
     let step = SETUP.with_borrow(|st| st.step);
     match step {
         0 => {
-            track_chosen(ui);
+            if !track_chosen(ui) {
+                return;
+            }
+            settings_ui::notice(ui, "", false);
             SETUP.with_borrow_mut(|st| st.step = 1);
         }
         1 => {
@@ -401,9 +411,8 @@ fn forward(ui: &Panel) {
                 SETUP.with_borrow(|st| (st.download, st.pictures, st.needs.clone(), st.pictures_state.clone()));
             let mut changes = Map::new();
             changes.insert("model_download_asked".into(), json!(true));
-            if pictures {
-                changes.insert("picture_search".into(), json!(true));
-            }
+            // Always persist picture_search so unchecking saves false.
+            changes.insert("picture_search".into(), json!(pictures));
             let _ = save_changes(&home, &changes);
             if download {
                 for key in needs {
@@ -413,6 +422,7 @@ fn forward(ui: &Panel) {
             if pictures && pictures_state.is_some_and(|p| p.r#where == "missing" && p.downloadable) {
                 settings_ui::start_download(ui, PICTURE_MODEL);
             }
+            settings_ui::notice(ui, "", false);
             SETUP.with_borrow_mut(|st| st.step = 2);
         }
         _ => {
@@ -428,11 +438,16 @@ fn forward(ui: &Panel) {
     render(ui);
 }
 
-/// Step 1's Continue: tracks the ticked folders ("only new files" when chosen); one indexing run for them all.
-fn track_chosen(ui: &Panel) {
+fn track_chosen(ui: &Panel) -> bool {
     let home = home();
-    let (chosen, only_new) = SETUP.with_borrow(|st| (st.rows.iter().filter(|r| r.ticked && !r.tracked).map(|r| r.folder.clone()).collect::<Vec<_>>(), st.only_new));
+    let (chosen, only_new) = SETUP.with_borrow(|st| {
+        (
+            st.rows.iter().filter(|r| r.ticked && !r.tracked).map(|r| r.folder.clone()).collect::<Vec<_>>(),
+            st.only_new,
+        )
+    });
     let mut tracked = 0;
+    let mut ok = true;
     for folder in chosen {
         match settings_ui::track(&home, &folder, only_new.then(now)) {
             Ok(()) => {
@@ -443,15 +458,18 @@ fn track_chosen(ui: &Panel) {
                     }
                 });
             }
-            Err(problem) => ui.global::<Prefs>().set_notice(problem.into()),
+            Err(problem) => {
+                settings_ui::notice(ui, &problem, true);
+                ok = false;
+            }
         }
     }
     if tracked > 0 {
         settings_ui::folders_changed();
     }
+    ok
 }
 
-/// Start Juno at sign-in (on) or not; ``keep_existing``: only when it was never settled. Written off the UI thread.
 fn choose_start_login(_ui: &Panel, on: bool, keep_existing: bool) {
     let home = home();
     if keep_existing && stored(&home).get("start_with_windows_configured").and_then(Value::as_bool).unwrap_or(false) {
@@ -468,7 +486,6 @@ fn choose_start_login(_ui: &Panel, on: bool, keep_existing: bool) {
     });
 }
 
-/// Setup finished or skipped: never shown by itself again; search with the cursor in the box.
 fn finish_setup(ui: &Panel) {
     let mut changes = Map::new();
     changes.insert("setup_done".into(), json!(true));
@@ -484,13 +501,11 @@ fn finish_setup(ui: &Panel) {
     crate::refresh_status(ui);
 }
 
-/// Shows ``step`` as it is (snapshots).
 pub fn show_step(ui: &Panel, step: usize) {
     SETUP.with_borrow_mut(|st| st.step = step.min(2));
     render(ui);
 }
 
-/// The shortcut was pressed: while step 3 shows, it ticks the keycaps instead of hiding the panel (true).
 pub fn shortcut_pressed(ui: &Panel) -> bool {
     let on_step_3 = SETUP.with_borrow(|st| st.showing && st.step == 2);
     if on_step_3 {
@@ -500,7 +515,6 @@ pub fn shortcut_pressed(ui: &Panel) -> bool {
     on_step_3
 }
 
-/// The shortcut changed (Settings or step 3): it has not been tried yet.
 pub fn hotkey_changed(ui: &Panel) {
     SETUP.with_borrow_mut(|st| st.tried = false);
     render(ui);

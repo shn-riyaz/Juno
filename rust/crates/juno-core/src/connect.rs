@@ -97,42 +97,47 @@ fn hide(_command: &mut Command) {}
 /// Runs a tool's CLI (``cwd``: its folder, for per-folder entries). (exit code, what it said)
 fn run(args: &[String], cwd: Option<&Path>) -> Result<(i32, String), String> {
     let name = Path::new(&args[0]).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    // a .cmd (npm's shims) runs through cmd
-    let mut command = if args[0].to_lowercase().ends_with(".cmd") || args[0].to_lowercase().ends_with(".bat") {
-        let mut c = Command::new("cmd");
-        c.arg("/c").args(args);
-        c
-    } else {
-        let mut c = Command::new(&args[0]);
-        c.args(&args[1..]);
-        c
-    };
+    let mut command = Command::new(&args[0]);
+    command.args(&args[1..]);
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     hide(&mut command);
     let mut child = command.spawn().map_err(|e| format!("{name} did not run: {e}"))?;
+    let (mut out_pipe, mut err_pipe) = (child.stdout.take(), child.stderr.take());
+    let stdout_thread = std::thread::spawn(move || {
+        let mut text = String::new();
+        if let Some(s) = out_pipe.as_mut() {
+            let _ = s.read_to_string(&mut text);
+        }
+        text
+    });
+    let stderr_thread = std::thread::spawn(move || {
+        let mut text = String::new();
+        if let Some(s) = err_pipe.as_mut() {
+            let _ = s.read_to_string(&mut text);
+        }
+        text
+    });
     let started = Instant::now();
-    loop {
+    let status = loop {
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
-            let mut out = String::new();
-            let mut err = String::new();
-            if let Some(mut s) = child.stdout.take() {
-                let _ = s.read_to_string(&mut out);
-            }
-            if let Some(mut s) = child.stderr.take() {
-                let _ = s.read_to_string(&mut err);
-            }
-            let said = if err.trim().is_empty() { out } else { err };
-            return Ok((status.code().unwrap_or(-1), said.trim().to_string()));
+            break status;
         }
         if started.elapsed() > CLI_TIMEOUT {
             let _ = child.kill();
+            let _ = child.wait();
+            let _ = stdout_thread.join();
+            let _ = stderr_thread.join();
             return Err(format!("{name} did not run: it took longer than {} s", CLI_TIMEOUT.as_secs()));
         }
         std::thread::sleep(Duration::from_millis(50));
-    }
+    };
+    let out = stdout_thread.join().unwrap_or_default();
+    let err = stderr_thread.join().unwrap_or_default();
+    let said = if err.trim().is_empty() { out } else { err };
+    Ok((status.code().unwrap_or(-1), said.trim().to_string()))
 }
 
 /// Starts the server as an AI tool would (``entry``: command, args, env), from an unrelated folder, and runs the MCP
@@ -143,7 +148,9 @@ pub fn check_server(entry: &Value, timeout: Duration) -> Result<(), String> {
         return Err(format!("The program it runs is missing: {command}"));
     }
     let args: Vec<String> = entry.get("args").and_then(Value::as_array).map(|a| a.iter().map(text).collect()).unwrap_or_default();
-    let folder = std::env::temp_dir().join(format!("juno-check-{}-{}", std::process::id(), Instant::now().elapsed().as_nanos()));
+    let mut nonce = [0u8; 8];
+    let _ = getrandom::fill(&mut nonce);
+    let folder = std::env::temp_dir().join(format!("juno-check-{}-{:016x}", std::process::id(), u64::from_le_bytes(nonce)));
     let _ = std::fs::create_dir_all(&folder);
     let mut process = Command::new(command);
     process.args(&args).current_dir(&folder).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());

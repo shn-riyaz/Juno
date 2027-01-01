@@ -32,17 +32,10 @@ pub fn open_page() {
     }
 }
 
-/// Opens an https address in the default browser.
+/// Opens an https address in the default browser via `juno_core::opener::open_url` (ShellExecuteW).
 pub fn open_url(url: &str) {
-    if url.starts_with("https://") {
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            // rundll32 opens the address in the default browser without a console window
-            let _ = std::process::Command::new("rundll32.exe").args(["url.dll,FileProtocolHandler", url]).creation_flags(0x0800_0000).spawn();
-        }
-        #[cfg(not(windows))]
-        let _ = std::process::Command::new("open").arg(url).spawn();
+    if let Err(err) = juno_core::opener::open_url(url) {
+        eprintln!("Could not open URL: {err}");
     }
 }
 
@@ -81,11 +74,19 @@ pub mod tray {
     //! and a click on it (NIN_BALLOONUSERCLICK, which tray-icon's window passes over: its window procedure is wrapped).
     //! The indexing notices (indexing.rs) are shown from here too.
 
-    use std::sync::{Arc, Mutex};
+    use std::collections::VecDeque;
+    use std::sync::{Arc, LazyLock, Mutex};
 
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-    use windows_sys::Win32::UI::Shell::{Shell_NotifyIconW, NIF_INFO, NIIF_USER, NIM_MODIFY, NOTIFYICONDATAW};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{CallWindowProcW, SetWindowLongPtrW, GWLP_WNDPROC, WM_USER, WNDPROC};
+    use windows_sys::Win32::UI::Shell::{Shell_NotifyIconW, NIF_INFO, NIIF_INFO, NIIF_USER, NIM_MODIFY, NOTIFYICONDATAW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CallWindowProcW, LoadIconW, SetWindowLongPtrW, GWLP_WNDPROC, IDI_APPLICATION, WM_USER, WNDPROC,
+    };
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> *mut std::ffi::c_void;
+    }
 
     /// tray-icon's callback message.
     const TRAY_MESSAGE: u32 = 6002;
@@ -93,17 +94,33 @@ pub mod tray {
     /// to the first of these numbers that names an icon of the window (Juno has one).
     const ICON_IDS: std::ops::RangeInclusive<u32> = 1..=8;
     const NIN_BALLOONUSERCLICK: u32 = WM_USER + 5;
+    const MAX_HISTORY: usize = 8;
 
     static mut PREVIOUS: WNDPROC = None;
 
     pub type Clicked = Arc<dyn Fn() + Send + Sync>;
-    /// What a click on the notification shown last does.
-    static CLICKED: Mutex<Option<Clicked>> = Mutex::new(None);
+
+    struct Entry {
+        #[allow(dead_code)]
+        kind: String,
+        action: Clicked,
+    }
+
+    /// Recent notification click handlers (newest at back) so distinct kinds don't silently clobber each other.
+    static CLICKED: LazyLock<Mutex<VecDeque<Entry>>> = LazyLock::new(|| Mutex::new(VecDeque::new()));
+    /// Latest handler by key (e.g. "update", "indexing", "engine").
+    static LATEST_KIND: LazyLock<Mutex<Option<String>>> = LazyLock::new(|| Mutex::new(None));
 
     unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         if message == TRAY_MESSAGE && (lparam as u32 & 0xffff) == NIN_BALLOONUSERCLICK {
-            let clicked = CLICKED.lock().unwrap().clone();
-            if let Some(clicked) = clicked {
+            let action = {
+                let latest = LATEST_KIND.lock().unwrap().clone();
+                let queue = CLICKED.lock().unwrap();
+                latest
+                    .and_then(|k| queue.iter().rev().find(|e| e.kind == k).map(|e| e.action.clone()))
+                    .or_else(|| queue.back().map(|e| e.action.clone()))
+            };
+            if let Some(clicked) = action {
                 clicked();
             }
         }
@@ -118,18 +135,57 @@ pub mod tray {
         }
     }
 
-    fn wide<const N: usize>(text: &str) -> [u16; N] {
+    /// Encodes UTF-8 into a fixed UTF-16 buffer without splitting a surrogate pair.
+    pub fn wide<const N: usize>(text: &str) -> [u16; N] {
         let mut out = [0u16; N];
-        for (slot, unit) in out.iter_mut().take(N - 1).zip(text.encode_utf16()) {
-            *slot = unit;
+        if N <= 1 {
+            return out;
+        }
+        let max_units = N - 1;
+        let mut pos = 0usize;
+        for ch in text.chars() {
+            let mut buf = [0u16; 2];
+            let units = ch.encode_utf16(&mut buf);
+            if pos + units.len() > max_units {
+                break;
+            }
+            for &u in units.iter() {
+                out[pos] = u;
+                pos += 1;
+            }
         }
         out
     }
 
-    /// Shows ``title`` and ``text`` from the tray icon whose window is ``hwnd``, with Juno's icon; ``clicked`` runs (on
-    /// the UI thread) when it is clicked.
+    fn load_balloon_icon() -> *mut std::ffi::c_void {
+        unsafe {
+            let module = GetModuleHandleW(std::ptr::null());
+            let mut icon = LoadIconW(module, 1usize as *const u16); // IDI_ICON1 if embedded by build.rs
+            if icon.is_null() {
+                icon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
+            }
+            icon
+        }
+    }
+
+    /// Shows ``title`` and ``text`` from the tray icon whose window is ``hwnd``; ``clicked`` runs (on the UI thread)
+    /// when it is clicked.
+    #[allow(dead_code)]
     pub fn notify(hwnd: HWND, title: &str, text: &str, clicked: Clicked) -> bool {
-        *CLICKED.lock().unwrap() = Some(clicked);
+        notify_kind(hwnd, "default", title, text, clicked)
+    }
+
+    /// Same as [`notify`], tagged with `kind` so distinct notification categories keep their own history entry.
+    pub fn notify_kind(hwnd: HWND, kind: &str, title: &str, text: &str, clicked: Clicked) -> bool {
+        {
+            let mut queue = CLICKED.lock().unwrap();
+            queue.retain(|e| e.kind != kind);
+            if queue.len() >= MAX_HISTORY {
+                queue.pop_front();
+            }
+            queue.push_back(Entry { kind: kind.to_string(), action: clicked });
+        }
+        *LATEST_KIND.lock().unwrap() = Some(kind.to_string());
         unsafe {
             let mut data: NOTIFYICONDATAW = std::mem::zeroed();
             data.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
@@ -137,11 +193,30 @@ pub mod tray {
             data.uFlags = NIF_INFO;
             data.szInfoTitle = wide(title);
             data.szInfo = wide(text);
-            data.dwInfoFlags = NIIF_USER;
+            let icon = load_balloon_icon();
+            if !icon.is_null() {
+                data.hBalloonIcon = icon;
+                data.dwInfoFlags = NIIF_USER;
+            } else {
+                data.dwInfoFlags = NIIF_INFO;
+            }
             ICON_IDS.into_iter().any(|id| {
                 data.uID = id;
                 Shell_NotifyIconW(NIM_MODIFY, &data) != 0
             })
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    #[test]
+    fn wide_never_splits_surrogate_pair() {
+        // '😀' takes 2 UTF-16 code units. With N = 3 (2 usable units + NUL), after 'a' (1 unit), '😀' won't fit -> stopped cleanly.
+        let w: [u16; 3] = super::tray::wide("a😀b");
+        assert_eq!(w, [b'a' as u16, 0, 0]);
+        let w2: [u16; 4] = super::tray::wide("a😀b");
+        let end = w2.iter().position(|&c| c == 0).unwrap();
+        assert_eq!(String::from_utf16(&w2[..end]).unwrap(), "a😀");
     }
 }

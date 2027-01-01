@@ -4,6 +4,7 @@ import { Palette } from "std-widgets.slint";
 
 export global Theme {
     in-out property <string> choice: "system"; // settings.json 'theme': system | dark | light
+    in-out property <bool> reduce-motion;
     out property <bool> dark: choice == "dark" || (choice != "light" && Palette.color-scheme != ColorScheme.light);
     out property <color> body-light: dark ? #281c2f : #fff8f3;
     out property <color> body: dark ? #221828 : #fcf5f0;
@@ -28,23 +29,24 @@ export global Theme {
 export component PillButton inherits Rectangle {
     in property <string> label;
     in property <bool> primary;
+    in property <bool> compact;
     callback clicked();
-    height: 30px;
-    width: label-text.preferred-width + 30px;
-    border-radius: 8px;
+    height: compact ? 25px : 30px;
+    width: label-text.preferred-width + (compact ? 18px : 30px);
+    border-radius: compact ? 7px : 8px;
     background: primary ? (touch.pressed ? Theme.accent.darker(0.15) : Theme.accent)
                         : (touch.pressed ? Theme.fill-strong : touch.has-hover ? Theme.fill-strong : Theme.fill);
+    animate background { duration: Theme.reduce-motion ? 0ms : 100ms; }
     label-text := Text {
         text: label;
         color: primary ? Theme.accent-text : Theme.text;
-        font-size: 13px;
+        font-size: compact ? 11.5px : 13px;
         font-weight: primary ? 700 : 500;
         horizontal-alignment: center;
         vertical-alignment: center;
     }
     touch := TouchArea { clicked => { root.clicked(); } }
 }
-
 
 // An on/off switch (ui_kit.Toggle): 38×22, the accent colour when on.
 export component Toggle inherits Rectangle {
@@ -56,11 +58,11 @@ export component Toggle inherits Rectangle {
     border-radius: 11px;
     opacity: enabled ? 1 : 0.4;
     background: checked ? Theme.accent : Theme.fill-strong;
-    animate background { duration: 120ms; }
+    animate background { duration: Theme.reduce-motion ? 0ms : 120ms; }
     knob := Rectangle {
         y: 2px;
         x: checked ? parent.width - self.width - 2px : 2px;
-        animate x { duration: 140ms; easing: ease-out; }
+        animate x { duration: Theme.reduce-motion ? 0ms : 140ms; easing: ease-out; }
         width: 18px;
         height: 18px;
         border-radius: 9px;

@@ -16,6 +16,8 @@ use serde_json::{json, Map, Value};
 pub const TEXT_SUFFIXES: &[&str] =
     &[".txt", ".md", ".markdown", ".csv", ".tsv", ".log", ".rst", ".json", ".yaml", ".yml", ".html", ".htm", ".xml", ".ini", ".cfg", ".toml"];
 pub const OFFICE_SUFFIXES: &[&str] = &[".docx", ".pptx", ".xlsx"];
+/// Saved emails (mail.rs).
+pub const MAIL_SUFFIXES: &[&str] = &[".eml", ".msg"];
 pub const IMAGE_SUFFIXES: &[&str] = &[".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff"];
 pub const VIDEO_SUFFIXES: &[&str] = &[".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v", ".wmv", ".mpeg", ".mpg"];
 
@@ -55,7 +57,7 @@ impl std::fmt::Display for ExtractError {
     }
 }
 
-fn failed(message: impl std::fmt::Display) -> ExtractError {
+pub(crate) fn failed(message: impl std::fmt::Display) -> ExtractError {
     ExtractError::Failed(message.to_string())
 }
 
@@ -86,6 +88,7 @@ pub fn unsupported_reason(path: &str) -> Option<String> {
     }
     let supported = TEXT_SUFFIXES.contains(&suffix.as_str())
         || OFFICE_SUFFIXES.contains(&suffix.as_str())
+        || MAIL_SUFFIXES.contains(&suffix.as_str())
         || suffix == ".pdf"
         || is_media(&suffix);
     if !supported {
@@ -113,6 +116,7 @@ pub fn extract(path: &str, deferred: &mut Vec<i64>) -> Result<Vec<Passage>, Extr
         ".docx" => docx(path),
         ".pptx" => pptx(path),
         ".xlsx" => xlsx(path),
+        ".eml" | ".msg" => crate::mail::passages(path),
         _ => Err(ExtractError::Unsupported("Read by the Python app for now".into())),
     }
 }
@@ -211,10 +215,17 @@ pub fn chunk_units(
         if buffer.is_empty() {
             opened = section.clone();
         }
-        while chars(&text) > CHUNK_CHARS * 2 {
-            // one huge line: split it on its own
-            flush(&mut passages, take(&text, CHUNK_CHARS), *number, *number, &opened);
-            text = text.chars().skip(CHUNK_CHARS).collect();
+        if chars(&text) > CHUNK_CHARS * 2 {
+            // one huge line: split it in a single O(N) pass on char boundaries
+            let byte_starts: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+            let mut pos = 0;
+            while byte_starts.len() - pos > CHUNK_CHARS * 2 {
+                let start_b = byte_starts[pos];
+                let end_b = byte_starts[pos + CHUNK_CHARS];
+                flush(&mut passages, text[start_b..end_b].to_string(), *number, *number, &opened);
+                pos += CHUNK_CHARS;
+            }
+            text = text[byte_starts[pos]..].to_string();
         }
         buffer.push(text);
         first.get_or_insert(*number);
@@ -307,12 +318,15 @@ impl Office {
 
     /// A part's XML text (parsed by the caller: roxmltree borrows it).
     fn part(&mut self, name: &str) -> Result<String, ExtractError> {
-        let mut entry = self.archive.by_name(name).map_err(|_| failed(format!("There is no item named '{name}' in the archive")))?;
+        let entry = self.archive.by_name(name).map_err(|_| failed(format!("There is no item named '{name}' in the archive")))?;
         if entry.size() > MAX_ZIP_PART {
             return Err(failed(format!("{name} is unreasonably large")));
         }
-        let mut bytes = Vec::with_capacity(entry.size() as usize);
-        entry.read_to_end(&mut bytes).map_err(failed)?;
+        let mut bytes = Vec::with_capacity((entry.size() as usize).min(1 << 20));
+        entry.take(MAX_ZIP_PART + 1).read_to_end(&mut bytes).map_err(failed)?;
+        if bytes.len() as u64 > MAX_ZIP_PART {
+            return Err(failed(format!("{name} is unreasonably large")));
+        }
         let text = String::from_utf8(bytes).map_err(|_| failed(format!("{name}: not UTF-8 XML")))?;
         Ok(text)
     }

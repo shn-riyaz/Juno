@@ -1,7 +1,7 @@
 #!/bin/bash
 # Install or update Juno on a Mac. Run it again to update:
 #
-#   curl -fsSL https://raw.githubusercontent.com/ScriptSage1/Juno/main/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/shn-riyaz/Juno/main/install.sh | bash
 #
 # A file downloaded with curl is not marked as quarantined, so Gatekeeper does not block the unsigned app.
 #
@@ -13,26 +13,40 @@
 #   JUNO_DIR=~/Apps      install there instead of /Applications (or ~/Applications when /Applications is not writable)
 set -euo pipefail
 
-REPO=ScriptSage1/Juno
+REPO=shn-riyaz/Juno
 [ "$(uname -s)" = Darwin ] || { echo "Juno's installer is for macOS." >&2; exit 1; }
 
 src="${1:-}"
+src_clean="${src%%\?*}"
 if [ -z "$src" ]; then
   if [ -n "${JUNO_VERSION:-}" ]; then
     api="https://api.github.com/repos/$REPO/releases/tags/v${JUNO_VERSION#v}"
   else
-    api="https://api.github.com/repos/$REPO/releases/latest"
+    api="https://api.github.com/repos/$REPO/releases?per_page=20"
   fi
   auth=()
   [ -z "${GITHUB_TOKEN:-}" ] || auth=(-H "Authorization: Bearer $GITHUB_TOKEN")
 
   echo "Looking for the Juno release..."
   release="$(curl -fsSL ${auth[@]+"${auth[@]}"} "$api")" || { echo "Could not read $api" >&2; exit 1; }
-  url="$(printf '%s' "$release" | grep -o '"browser_download_url": *"[^"]*macos-universal\.zip"' | head -n 1 | sed 's/.*: *"\(.*\)"/\1/')"
-  [ -n "$url" ] || { echo "That release has no Mac download." >&2; exit 1; }
-  version="$(basename "$url" | sed 's/^Juno-\(.*\)-macos-universal\.zip$/\1/')"
+  url="$(printf '%s' "$release" | /usr/bin/perl -MJSON::PP -0777 -ne '
+    my $data = eval { decode_json($_) };
+    exit 1 unless $data;
+    my @releases = ref($data) eq "ARRAY" ? @$data : ($data);
+    for my $r (@releases) {
+      next if $r->{draft};
+      for my $a (@{$r->{assets} || []}) {
+        if (($a->{name} || "") =~ /macos-universal\.zip$/ && $a->{browser_download_url}) {
+          print $a->{browser_download_url}, "\n";
+          exit 0;
+        }
+      }
+    }
+  ')"
+  [ -n "$url" ] || { echo "No release with a Mac download was found." >&2; exit 1; }
+  version="$(basename "${url%%\?*}" | sed 's/^Juno-\(.*\)-macos-universal\.zip$/\1/')"
 else
-  version="$(basename "$src" | sed -n 's/^Juno-\(.*\)-macos-universal\..*$/\1/p')"
+  version="$(basename "$src_clean" | sed -n 's/^Juno-\(.*\)-macos-universal\..*$/\1/p')"
   version="${version:-local}"
 fi
 
@@ -48,28 +62,64 @@ if [ -d "$dest" ]; then
 fi
 
 tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
+mnt=""
+cleanup() {
+  if [ -n "$mnt" ] && [ -d "$mnt" ]; then
+    hdiutil detach "$mnt" >/dev/null 2>&1 || hdiutil detach -force "$mnt" >/dev/null 2>&1 || true
+  fi
+  rm -rf "$tmp"
+}
+trap cleanup EXIT
+
 case "$src" in
-  http://*|https://*) echo "Downloading Juno $version..."; curl -fL --progress-bar -o "$tmp/$(basename "$src")" "$src"; src="$tmp/$(basename "$src")" ;;
-  "") echo "Downloading Juno $version (a few hundred MB)..."; curl -fL --progress-bar -o "$tmp/Juno.zip" "$url"; src="$tmp/Juno.zip" ;;
+  http://*|https://*)
+    fname="$(basename "$src_clean")"
+    [ -n "$fname" ] || fname="Juno.zip"
+    echo "Downloading Juno $version..."
+    curl -fL --progress-bar -o "$tmp/$fname" "$src"
+    src="$tmp/$fname"
+    src_clean="$src" ;;
+  "")
+    echo "Downloading Juno $version (a few hundred MB)..."
+    curl -fL --progress-bar -o "$tmp/Juno.zip" "$url"
+    src="$tmp/Juno.zip"
+    src_clean="$src" ;;
   *) [ -f "$src" ] || { echo "No such file: $src" >&2; exit 1; } ;;
 esac
-case "$src" in
+case "$src_clean" in
   *.dmg)
     mnt="$tmp/mnt"; mkdir -p "$mnt"
     hdiutil attach "$src" -nobrowse -readonly -mountpoint "$mnt" >/dev/null
-    app="$(find "$mnt" -maxdepth 2 -name Juno.app | head -n 1)"
-    [ -n "$app" ] || { hdiutil detach "$mnt" >/dev/null; echo "The disk image does not hold Juno.app." >&2; exit 1; }
+    app="$(find "$mnt" -maxdepth 2 -name Juno.app -print | sed -n '1p')"
+    [ -n "$app" ] || { echo "The disk image does not hold Juno.app." >&2; exit 1; }
     ditto "$app" "$tmp/Juno.app"
-    hdiutil detach "$mnt" >/dev/null ;;
+    hdiutil detach "$mnt" >/dev/null
+    mnt="" ;;
   *) ditto -x -k "$src" "$tmp" ;;
 esac
 [ -d "$tmp/Juno.app" ] || { echo "The download does not hold Juno.app." >&2; exit 1; }
 
-if pgrep -f "$dest/Contents/Resources/" >/dev/null 2>&1; then
+juno_pids() {
+  for target in "$dest" /Applications/Juno.app "$HOME/Applications/Juno.app"; do
+    pgrep -f "$target/Contents/Resources/" 2>/dev/null || true
+  done
+}
+
+if [ -n "$(juno_pids)" ]; then
   echo "Closing the running Juno..."
-  pkill -f "$dest/Contents/Resources/" || true
-  sleep 2
+  for target in "$dest" /Applications/Juno.app "$HOME/Applications/Juno.app"; do
+    pkill -f "$target/Contents/Resources/" 2>/dev/null || true
+  done
+  for _ in $(seq 1 12); do
+    [ -z "$(juno_pids)" ] && break
+    sleep 0.5
+  done
+  if [ -n "$(juno_pids)" ]; then
+    for target in "$dest" /Applications/Juno.app "$HOME/Applications/Juno.app"; do
+      pkill -9 -f "$target/Contents/Resources/" 2>/dev/null || true
+    done
+    sleep 0.5
+  fi
 fi
 
 rm -rf "$dest"

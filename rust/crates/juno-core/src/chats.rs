@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use chrono::{Local, TimeZone};
+use chrono::{DateTime, Local, TimeZone};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
@@ -179,7 +179,9 @@ impl ChatStore {
         }
         let created = chat.data.get("created").and_then(Value::as_f64).filter(|c| *c != 0.0);
         let when = created.unwrap_or_else(|| chat.data["updated"].as_f64().unwrap_or(0.0));
-        let stamp = Local.timestamp_opt(when as i64, 0).single().map(|t| t.format("%Y-%m-%d %H-%M").to_string()).unwrap_or_default();
+        let stamp = DateTime::from_timestamp(when as i64, 0)
+            .map(|dt| dt.with_timezone(&Local).format("%Y-%m-%d %H-%M").to_string())
+            .unwrap_or_default();
         let _held = LOCK.lock().unwrap();
         std::fs::create_dir_all(&self.folder)?;
         let old = chat.file.clone().or_else(|| self.path_of(chat.id()));

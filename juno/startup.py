@@ -124,6 +124,8 @@ def move_from_alfred(startup=None, start_menu=None):
     """Juno was called Alfred until November 2026. An Alfred.lnk in the Startup folder or the Start menu that belongs to
     this install (its working folder is this one) is replaced by Juno.lnk, so start-at-sign-in and the Start menu entry
     stay as the user had them; Alfred's notification registration is removed. Returns the shortcuts replaced."""
+    if os.name != 'nt':
+        return []
     replaced = []
     for folder, make in ((Path(startup or startup_folder()), enable), (Path(start_menu or start_menu_folder()), add_to_start_menu)):
         old = folder / OLD_NAME
@@ -135,12 +137,11 @@ def move_from_alfred(startup=None, start_menu=None):
             replaced.append(old)
         except OSError as error:
             logging.getLogger('juno').warning('Could not replace %s: %s', old, error)
-    if os.name == 'nt':
-        try:
-            import winreg
-            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, rf'Software\Classes\AppUserModelId\{OLD_APP_ID}')
-        except OSError:  # not there (already removed, or never registered)
-            pass
+    try:
+        import winreg
+        winreg.DeleteKey(winreg.HKEY_CURRENT_USER, rf'Software\Classes\AppUserModelId\{OLD_APP_ID}')
+    except OSError:  # not there (already removed, or never registered)
+        pass
     return replaced
 
 
@@ -181,18 +182,23 @@ def enabled(folder=None):
     if sys.platform == 'darwin':
         return _mac_enabled(folder)
     link = Path(folder or startup_folder()) / NAME
-    return link.is_file() and _points_here(shortcut.read(link))
+    try:
+        return link.is_file() and _points_here(shortcut.read(link))
+    except OSError:
+        return False
 
 
 def refresh(folder=None):
-    """Rewrite the Startup shortcut only when it points at this Juno but is out of date (arguments or icon), so a normal
-    start writes nothing to the Startup folder."""
+    """Rewrite the Startup shortcut (or macOS LaunchAgent) only when it points at this Juno or is out of date."""
     if sys.platform == 'darwin':
-        return False
+        return _mac_refresh(folder)
     link = Path(folder or startup_folder()) / NAME
     if not link.is_file():
         return False
-    found = shortcut.read(link)
+    try:
+        found = shortcut.read(link)
+    except OSError:
+        return False
     if not _points_here(found) or (found['arguments'] == command()[1] and _same(found['icon'], ICON)):
         return False
     enable(folder)
@@ -238,6 +244,18 @@ def _mac_enabled(path=None):
         return plistlib.loads(path.read_bytes()).get('ProgramArguments') == _mac_arguments()
     except (OSError, ValueError):
         return False
+
+
+def _mac_refresh(path=None):
+    path = Path(path or agent_path())
+    try:
+        current = plistlib.loads(path.read_bytes()).get('ProgramArguments')
+    except (OSError, ValueError):
+        return False
+    if current == _mac_arguments():
+        return False
+    _mac_enable(path)
+    return True
 
 
 def enable(folder=None):

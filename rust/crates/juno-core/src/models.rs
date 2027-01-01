@@ -48,7 +48,7 @@ pub const EMBED_TEXT: ModelFile = ModelFile {
     size: 303_957_280,
     sha256: "111e84992a0406bacb70d11dddd8874001c783cc56b82c462ec82a2f5b8d08b1",
     licence: EMBED_LICENCE,
-    urls: &["https://github.com/ScriptSage1/Juno/releases/download/models-embeddinggemma-2/embeddinggemma-2-text-q8_0.gguf"],
+    urls: &["https://github.com/shn-riyaz/Juno/releases/download/models-embeddinggemma-2/embeddinggemma-2-text-q8_0.gguf"],
 };
 
 pub const EMBED_PICTURES: ModelFile = ModelFile {
@@ -60,7 +60,7 @@ pub const EMBED_PICTURES: ModelFile = ModelFile {
     size: 980_895_232,
     sha256: "74bf65c860d292a1eebafd7ca85b44532a2528f03017f9204fe1695916d2c66f",
     licence: EMBED_LICENCE,
-    urls: &["https://github.com/ScriptSage1/Juno/releases/download/models-embeddinggemma-2/embeddinggemma-2-mmproj.gguf"],
+    urls: &["https://github.com/shn-riyaz/Juno/releases/download/models-embeddinggemma-2/embeddinggemma-2-mmproj.gguf"],
 };
 
 pub const ANSWER: ModelFile = ModelFile {
@@ -304,6 +304,7 @@ fn agent() -> ureq::Agent {
         .http_status_as_error(false)
         .timeout_connect(Some(TIMEOUT))
         .timeout_recv_response(Some(TIMEOUT))
+        .timeout_per_read(Some(Duration::from_secs(60)))
         .tls_config(crate::providers::tls())
         .build()
         .into()
@@ -507,6 +508,9 @@ pub fn remove(home: &Path, key: &str, runtime: Option<&Runtime>) -> Result<bool,
 /// Which files of the release zip Juno keeps: the server, its libraries and the licence files.
 fn kept(name: &str) -> bool {
     let base = name.replace('\\', "/").rsplit('/').next().unwrap_or("").to_lowercase();
+    if base == "ggml-rpc.dll" || base == "libggml-rpc.dylib" {
+        return false;
+    }
     base == "llama-server.exe"
         || base == SERVER
         || base.ends_with(".dll")
@@ -575,10 +579,19 @@ pub fn download_build(home: &Path, build: &Build, progress: &mut dyn FnMut(u64, 
         return Ok(target);
     }
     let archive = home.join("runtime").join(build.zip);
-    if !archive.exists() {
+    let mut need_fetch = !archive.exists();
+    if !need_fetch && sha256_of(&archive).as_deref() != Some(build.sha256) {
+        let _ = std::fs::remove_file(&archive);
+        need_fetch = true;
+    }
+    if need_fetch {
         fetch(build.label, build.urls, build.size, build.sha256, &archive, progress, cancel, build.unpacked)?;
     }
-    unpack_engine(&archive, &target)?;
+    check_space(&target, build.unpacked)?;
+    if let Err(error) = unpack_engine(&archive, &target) {
+        let _ = std::fs::remove_file(&archive);
+        return Err(error);
+    }
     let _ = std::fs::remove_file(&archive);
     Ok(target)
 }

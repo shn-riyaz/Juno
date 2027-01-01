@@ -69,6 +69,8 @@ DEFAULTS = {
     'start_with_windows_configured': False,
     # Once a day, ask GitHub whether a newer Juno is released and say so once per version (the Rust app does the asking).
     'check_updates': True,
+    # macOS memory budget for local models as a percentage of installed RAM (0 = unlimited).
+    'memory_limit_percent': 25 if sys.platform == 'darwin' else 0,
 }
 # Files of the app before M13 (when Juno was still called Alfred), moved aside by retire_legacy.
 LEGACY_FILES = ('settings.json', 'alfred.sqlite', 'alfred.sqlite-wal', 'alfred.sqlite-shm', 'claude-code-runs')
@@ -118,7 +120,16 @@ def retire_legacy(home):
         stored = json.loads(settings.read_text(encoding='utf-8-sig'))
     except (OSError, ValueError):
         return
-    if 'start_with_windows_configured' in stored:
+    if not isinstance(stored, dict) or 'start_with_windows_configured' in stored:
+        return
+    legacy_keys = ('ollama_context', 'ollama_autostart', 'base_url', 'context_model',
+                   'embed_provider', 'embed_base_url', 'embed_model')
+    has_legacy = (
+        any(key in stored for key in legacy_keys)
+        or stored.get('provider') == 'ollama'
+        or any((home / name).exists() for name in ('alfred.sqlite', 'claude-code-runs'))
+    )
+    if not has_legacy:
         return
     backup = home / 'old-app-backup'
     if backup.exists():

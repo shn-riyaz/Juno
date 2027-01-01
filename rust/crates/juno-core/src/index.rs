@@ -2,17 +2,19 @@
 //! A port of Index.search, _keyword, _phrases, _semantic, _matrix, _fuse, _rows and _place in juno/index.py: keyword
 //! and meaning matches fused by reciprocal rank.
 
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rusqlite::{params, Connection, OpenFlags};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use crate::embed::{QueryVectors, MIN_SIMILARITY, CONFIDENT_PICTURE_SIMILARITY};
+use crate::embed::{QueryVectors, CONFIDENT_PICTURE_SIMILARITY, MIN_SIMILARITY};
 use crate::location::location_label;
+pub use crate::paths::canonical;
+use crate::paths::{normcase, realpath};
 use crate::settings::Settings;
 use crate::text::{is_confident, snippet, tokens, variants, QueryProfile};
 
@@ -33,7 +35,6 @@ const SCOPED_SQL: &str = "SELECT rowid, bm25(fts, 1.0, 2.5) FROM fts WHERE fts M
 pub struct Scope {
     json: String,
     ids: std::collections::HashSet<i64>,
-    target: String,
 }
 
 /// A passage that may answer a question (retrieve in Python): its fused score and where it is.
@@ -64,23 +65,43 @@ fn parse_loc(text: Option<String>) -> Map<String, Value> {
     text.and_then(|l| serde_json::from_str::<Value>(&l).ok()).and_then(|v| v.as_object().cloned()).unwrap_or_default()
 }
 
-/// Python's paths.canonical: the real path, case-folded on Windows.
-pub fn canonical(path: &str) -> String {
-    normcase(&realpath(Path::new(path)).to_string_lossy())
-}
-
 #[derive(Debug, Clone)]
 pub struct SearchOptions {
     pub limit: usize,
     pub per_file: usize,
     pub include_weak: bool,
-    /// Only passages of this one file.
+    /// Only passages of these files and folders (one path, or several separated by newlines).
     pub path: Option<String>,
     /// Only files with these suffixes ('.pdf'); from extract::kind_suffixes.
     pub suffixes: Option<HashSet<String>>,
     /// Only files changed at or after / before these times (nanoseconds since 1970, as files.mtime_ns).
     pub modified_after: Option<f64>,
     pub modified_before: Option<f64>,
+}
+
+/// The files and folders a scope names (see Index::scope).
+pub fn scope_parts(scope: &str) -> impl Iterator<Item = &str> {
+    scope.split('\n').map(str::trim).filter(|p| !p.is_empty())
+}
+
+/// True when ``scope`` is exactly one file (or something that is not a folder on disk).
+pub fn is_single_file(scope: &str) -> bool {
+    let mut parts = scope_parts(scope);
+    matches!((parts.next(), parts.next()), (Some(p), None) if !Path::new(p).is_dir())
+}
+
+/// A scope in words: 'report.pdf', 'Invoices folder', '5 files'.
+pub fn scope_label(scope: &str) -> String {
+    let parts: Vec<&str> = scope_parts(scope).collect();
+    let name = |p: &str| Path::new(p).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.to_string());
+    match parts.as_slice() {
+        [] => String::new(),
+        [one] if Path::new(one).is_dir() => format!("{} folder", name(one)),
+        [one] => name(one),
+        many if many.iter().all(|p| Path::new(p).is_dir()) => format!("{} folders", many.len()),
+        many if many.iter().any(|p| Path::new(p).is_dir()) => format!("{} items", many.len()),
+        many => format!("{} files", many.len()),
+    }
 }
 
 impl Default for SearchOptions {
@@ -123,13 +144,21 @@ struct Fused {
     semantic_score: Option<f64>,
 }
 
-/// Every stored vector at unit length, one row each, rebuilt when meta's vectors_version changes.
-struct Matrix {
+/// Every stored vector scalar-quantized to int8 (per-row scale = max_abs / 127.0), ~4× less RAM than float32.
+pub struct Matrix {
     version: Option<String>,
     ids: Vec<i64>,
-    data: Vec<f32>,
+    data: Vec<i8>,
+    scales: Vec<f32>,
     dim: usize,
     picture: Vec<bool>,
+}
+
+/// Vector matrix shared across `Index` instances so multiple readers keep a single copy in memory.
+pub type SharedMatrix = Arc<Mutex<Option<Arc<Matrix>>>>;
+
+pub fn new_shared_matrix() -> SharedMatrix {
+    Arc::new(Mutex::new(None))
 }
 
 struct Row {
@@ -145,7 +174,7 @@ struct Row {
 pub struct Index {
     con: Connection,
     roots: Vec<PathBuf>,
-    matrix: RefCell<Option<Matrix>>,
+    matrix: SharedMatrix,
 }
 
 #[derive(Debug)]
@@ -176,37 +205,41 @@ impl From<rusqlite::Error> for IndexError {
 /// open hides a folder added later (and still shows one that was removed).
 pub struct LiveIndex {
     home: PathBuf,
+    shared: SharedMatrix,
     opened: Option<(Index, Vec<PathBuf>)>,
 }
 
 impl LiveIndex {
     pub fn new(home: &Path) -> LiveIndex {
-        LiveIndex { home: home.to_path_buf(), opened: None }
+        Self::new_shared(home, new_shared_matrix())
+    }
+
+    pub fn new_shared(home: &Path, shared: SharedMatrix) -> LiveIndex {
+        LiveIndex { home: home.to_path_buf(), shared, opened: None }
+    }
+
+    pub fn shared_matrix(&self) -> SharedMatrix {
+        Arc::clone(&self.shared)
     }
 
     pub fn get(&mut self) -> Result<&Index, IndexError> {
         let settings = Settings::load(&self.home);
         if self.opened.as_ref().is_none_or(|(_, folders)| *folders != settings.tracked_folders) {
             self.opened = None;
-            self.opened = Some((Index::open(&settings)?, settings.tracked_folders));
+            self.opened = Some((Index::open_shared(&settings, Arc::clone(&self.shared))?, settings.tracked_folders));
         }
         Ok(&self.opened.as_ref().expect("opened above").0)
     }
 }
 
-/// Python's os.path.normcase: case and separators folded on Windows, unchanged elsewhere.
-fn normcase(path: &str) -> String {
-    if cfg!(windows) { path.replace('/', "\\").to_lowercase() } else { path.to_string() }
-}
-
-/// Python's os.path.realpath, without Windows' \\?\ prefix; a path that cannot be resolved stays as given.
-fn realpath(path: &Path) -> PathBuf {
-    dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-}
-
 impl Index {
     /// Opens the index read-only (query_only), next to the Python app, which may be writing it.
     pub fn open(settings: &Settings) -> Result<Index, IndexError> {
+        Self::open_shared(settings, new_shared_matrix())
+    }
+
+    /// Opens the index reusing `shared` so concurrent/reopened readers share one quantized vector matrix.
+    pub fn open_shared(settings: &Settings, shared: SharedMatrix) -> Result<Index, IndexError> {
         let db = settings.db_path();
         if !db.is_file() {
             return Err(IndexError::Missing(db));
@@ -215,7 +248,48 @@ impl Index {
         con.busy_timeout(Duration::from_secs(30))?;
         con.pragma_update(None, "query_only", true)?;
         let roots = settings.tracked_folders.iter().map(|f| realpath(f)).collect();
-        Ok(Index { con, roots, matrix: RefCell::new(None) })
+        Ok(Index { con, roots, matrix: shared })
+    }
+
+    /// Schema version recorded in `meta`, if present.
+    pub fn schema_version(&self) -> Option<String> {
+        self.meta("schema_version")
+    }
+
+    /// Count of searchable files (`status='ok'`) per stored `files.root`.
+    pub fn folder_file_counts(&self) -> HashMap<String, usize> {
+        let mut counts = HashMap::new();
+        if let Ok(mut st) = self.con.prepare("SELECT root, count(*) FROM files WHERE status='ok' GROUP BY root") {
+            if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, Option<String>>(0)?.unwrap_or_default(), r.get::<_, i64>(1)?))) {
+                for (root, count) in rows.flatten() {
+                    counts.insert(root, count.max(0) as usize);
+                }
+            }
+        }
+        counts
+    }
+
+    /// Up to 50 files whose indexing failed (`status='error'`), as `(path, error)`.
+    pub fn problems(&self) -> Vec<(String, String)> {
+        self.con
+            .prepare("SELECT path, COALESCE(error, '') FROM files WHERE status='error' LIMIT 50")
+            .and_then(|mut st| st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect())
+            .unwrap_or_default()
+    }
+
+    /// True when `path` lies inside one of the tracked folders this index was opened with.
+    pub fn is_in_tracked_folder(&self, path: &str) -> bool {
+        let lowered = normcase(path);
+        let sep = if cfg!(windows) { '\\' } else { '/' };
+        self.roots.iter().any(|r| {
+            let r = normcase(&r.to_string_lossy());
+            let trimmed = r.trim_end_matches(sep);
+            if trimmed.is_empty() {
+                lowered.starts_with(sep)
+            } else {
+                lowered == trimmed || lowered.starts_with(&format!("{trimmed}{sep}"))
+            }
+        })
     }
 
     /// Files whose text is searchable (the footer's count; status()['files'] in Python).
@@ -229,12 +303,21 @@ impl Index {
         let sep = if cfg!(windows) { '\\' } else { '/' };
         let root = self.roots.iter().find(|r| {
             let r = normcase(&r.to_string_lossy());
-            lowered == r || lowered.starts_with(&format!("{}{sep}", r.trim_end_matches(sep)))
+            let trimmed = r.trim_end_matches(sep);
+            if trimmed.is_empty() {
+                lowered.starts_with(sep)
+            } else {
+                lowered == trimmed || lowered.starts_with(&format!("{trimmed}{sep}"))
+            }
         })?;
         let parent = Path::new(path).parent().unwrap_or(Path::new(""));
         let parent_parts: Vec<Component> = parent.components().collect();
         let root_len = root.components().count();
-        let mut parts = vec![root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()];
+        let root_label = root
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| root.to_string_lossy().trim_end_matches(['\\', '/']).to_string());
+        let mut parts = vec![root_label];
         if parent_parts.len() > root_len {
             parts.extend(parent_parts[root_len..].iter().map(|c| c.as_os_str().to_string_lossy().into_owned()));
         }
@@ -342,19 +425,31 @@ impl Index {
         self.con.query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0)).ok()
     }
 
-    /// Loads the stored vectors when they changed since the last search (meta's vectors_version).
-    fn load_matrix(&self) -> rusqlite::Result<()> {
+    /// Loads the stored vectors (int8 quantized) when they changed since the last search (meta's vectors_version).
+    fn load_matrix(&self) -> rusqlite::Result<Arc<Matrix>> {
         let version = self.meta("vectors_version");
-        if self.matrix.borrow().as_ref().is_some_and(|m| m.version == version) {
-            return Ok(());
+        {
+            let mut guard = self.matrix.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(m) = guard.as_ref().filter(|m| m.version == version) {
+                return Ok(Arc::clone(m));
+            }
+            *guard = None; // let the old matrix go before the new one is built
         }
-        *self.matrix.borrow_mut() = None; // let the old matrix go before the new one is built
         let (count, dim, dims): (i64, Option<i64>, i64) =
             self.con.query_row("SELECT count(*), max(dim), count(DISTINCT dim) FROM vectors", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         let dim = dim.unwrap_or(0).max(0) as usize;
-        let mut matrix = Matrix { version, ids: Vec::with_capacity(count as usize), data: vec![], dim, picture: vec![] };
-        if count > 0 && dims == 1 {
-            matrix.data.reserve(count as usize * dim);
+        let cap = count.max(0) as usize;
+        let mut matrix = Matrix {
+            version,
+            ids: Vec::with_capacity(cap),
+            data: vec![],
+            scales: Vec::with_capacity(cap),
+            dim,
+            picture: Vec::with_capacity(cap),
+        };
+        if cap > 0 && dims == 1 && dim > 0 {
+            matrix.data.reserve(cap * dim);
+            let mut row_f32 = Vec::with_capacity(dim);
             let mut statement = self.con.prepare("SELECT v.segment_id, v.vector, s.kind FROM vectors v LEFT JOIN segments s ON s.id = v.segment_id")?;
             let mut rows = statement.query([])?;
             while let Some(row) = rows.next()? {
@@ -362,18 +457,60 @@ impl Index {
                 if blob.len() != dim * 4 {
                     continue;
                 }
+                row_f32.clear();
+                row_f32.extend(blob.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])));
+                let max_abs = row_f32.iter().fold(0.0_f32, |m, &x| m.max(x.abs()));
+                let scale = if max_abs > 0.0 { max_abs / 127.0 } else { 0.0 };
+                let inv_scale = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+                for &x in &row_f32 {
+                    matrix.data.push((x * inv_scale).round().clamp(-127.0, 127.0) as i8);
+                }
+                matrix.scales.push(scale);
                 matrix.ids.push(row.get(0)?);
                 matrix.picture.push(row.get::<_, Option<String>>(2)?.as_deref() == Some("picture"));
-                matrix.data.extend(blob.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])));
             }
         }
-        *self.matrix.borrow_mut() = Some(matrix);
-        Ok(())
+        let arc = Arc::new(matrix);
+        let mut guard = self.matrix.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(Arc::clone(&arc));
+        Ok(arc)
+    }
+
+    /// Segment IDs matching the active suffix / modified-time filters.
+    fn filtered_segment_ids(&self, options: &SearchOptions) -> HashSet<i64> {
+        let (after, before) = (options.modified_after, options.modified_before);
+        let mut allowed_files = vec![];
+        if let Ok(mut st) = self.con.prepare_cached("SELECT path, mtime_ns FROM files") {
+            if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0)))) {
+                for (p, mtime_ns) in rows.flatten() {
+                    let suffix = Path::new(&p).extension().map(|e| format!(".{}", e.to_string_lossy().to_lowercase())).unwrap_or_default();
+                    let mtime = mtime_ns as f64;
+                    if options.suffixes.as_ref().is_none_or(|s| s.contains(&suffix))
+                        && after.is_none_or(|a| mtime >= a)
+                        && before.is_none_or(|b| mtime < b)
+                    {
+                        allowed_files.push(p);
+                    }
+                }
+            }
+        }
+        let mut ids = HashSet::new();
+        for batch in allowed_files.chunks(500) {
+            let marks = vec!["?"; batch.len()].join(",");
+            let sql = format!("SELECT id FROM segments WHERE path IN ({marks})");
+            if let Ok(mut st) = self.con.prepare(&sql) {
+                if let Ok(rows) = st.query_map(rusqlite::params_from_iter(batch), |r| r.get::<_, i64>(0)) {
+                    ids.extend(rows.flatten());
+                }
+            }
+        }
+        ids
     }
 
     /// Meaning matches [(segment id, similarity)], best first. Text passages and picture vectors each keep the matches
     /// near their own best one (a picture's similarity to a text query runs on its own scale). Also a note when
     /// meaning search had to be left out.
+    #[allow(clippy::too_many_arguments)]
     fn semantic(
         &self,
         query: &str,
@@ -381,17 +518,19 @@ impl Index {
         meaning: Option<&dyn QueryVectors>,
         band: f64,
         scope: Option<&Scope>,
+        allowed: Option<&HashSet<i64>>,
         pictures: bool,
     ) -> (Vec<(i64, f64)>, Option<String>) {
         let Some(meaning) = meaning else { return (vec![], None) };
         if self.meta("embed_signature") != Some(vector_signature(&meaning.signature())) {
             return (vec![], Some("Search by meaning is catching up — Rescan to finish.".into()));
         }
-        if self.load_matrix().is_err() {
+        let Ok(matrix) = self.load_matrix() else {
+            return (vec![], None);
+        };
+        if matrix.ids.is_empty() || matrix.dim == 0 {
             return (vec![], None);
         }
-        let matrix = self.matrix.borrow();
-        let Some(matrix) = matrix.as_ref().filter(|m| !m.ids.is_empty() && m.dim > 0) else { return (vec![], None) };
         let mut vector = match meaning.query_vector(query) {
             Ok(v) => v,
             Err(error) => return (vec![], Some(format!("Search by meaning unavailable ({error}); showing keyword matches."))),
@@ -401,11 +540,13 @@ impl Index {
         }
         let norm = vector.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-12);
         vector.iter_mut().for_each(|x| *x /= norm);
-        let scores = dot_all(&matrix.data, &vector, matrix.dim);
+        let scores = dot_all(&matrix.data, &matrix.scales, &vector, matrix.dim);
         let mut found: Vec<(i64, f64)> = vec![];
         let groups: &[bool] = if pictures && matrix.picture.iter().any(|p| *p) { &[false, true] } else { &[false] };
-        // with a scope, only that file's passages compete (and set the bar for "close to the best")
-        let inside = |i: usize| scope.is_none_or(|s| s.ids.contains(&matrix.ids[i]));
+        // with a scope or filter mask, only eligible passages compete (and set the bar for "close to the best")
+        let inside = |i: usize| {
+            scope.is_none_or(|s| s.ids.contains(&matrix.ids[i])) && allowed.is_none_or(|a| a.contains(&matrix.ids[i]))
+        };
         for picture in groups {
             let mut order: Vec<usize> = (0..scores.len()).filter(|i| matrix.picture[*i] == *picture && inside(*i)).collect();
             order.sort_by(|a, b| scores[*b].partial_cmp(&scores[*a]).unwrap_or(std::cmp::Ordering::Equal));
@@ -449,19 +590,30 @@ impl Index {
     /// ones, each file at most ``per_file`` times, ``limit`` in all.
     /// ``meaning``: the model for meaning matches (None: keyword search only).
     pub fn search(&self, query: &str, options: &SearchOptions, meaning: Option<&dyn QueryVectors>) -> Result<Vec<SearchResult>, IndexError> {
+        self.search_with_notes(query, options, meaning).map(|(results, _)| results)
+    }
+
+    /// Same as `search`, also returning notes even when there are no matching results.
+    pub fn search_with_notes(
+        &self,
+        query: &str,
+        options: &SearchOptions,
+        meaning: Option<&dyn QueryVectors>,
+    ) -> Result<(Vec<SearchResult>, Vec<String>), IndexError> {
         let query = query.trim();
         if query.is_empty() {
-            return Ok(vec![]);
+            return Ok((vec![], vec![]));
         }
         let limit = options.limit.clamp(1, 50);
         let (after, before) = (options.modified_after, options.modified_before);
         let filtered = options.suffixes.is_some() || after.is_some() || before.is_some();
         let pool = (limit * 4).max(40) * if filtered { 5 } else { 1 }; // a filter drops candidates after ranking: look further down
         let scope = options.path.as_deref().map(|p| self.scope(p));
+        let allowed = filtered.then(|| self.filtered_segment_ids(options));
         let profile = QueryProfile::new(query);
         let keyword = self.keyword(query, pool, scope.as_ref());
         let phrases = self.phrases(&profile, pool, scope.as_ref());
-        let (semantic, note) = self.semantic(query, pool, meaning, SEMANTIC_BAND, scope.as_ref(), true);
+        let (semantic, note) = self.semantic(query, pool, meaning, SEMANTIC_BAND, scope.as_ref(), allowed.as_ref(), true);
         let mut ordered = Self::fuse(&keyword, &semantic, &phrases, profile.semantic_weight);
         let ids: Vec<i64> = ordered.iter().map(|(id, _)| *id).collect();
         let rows = self.rows(&ids)?;
@@ -552,10 +704,14 @@ impl Index {
             *count += 1;
             results.push(make(id, info, row, folder, true));
         }
-        if let (Some(note), Some(first)) = (note, results.first_mut()) {
-            first.notes.push(note);
+        let mut notes = vec![];
+        if let Some(note) = note {
+            if let Some(first) = results.first_mut() {
+                first.notes.push(note.clone());
+            }
+            notes.push(note);
         }
-        Ok(results)
+        Ok((results, notes))
     }
 }
 
@@ -565,28 +721,77 @@ impl Index {
         self.place(path).unwrap_or_else(|| Path::new(path).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default())
     }
 
-    /// The passage ids of one file, matched the way paths are compared everywhere else.
-    pub fn scope(&self, path: &str) -> Scope {
-        let target = canonical(path);
-        let indexed: Vec<String> = self
+    /// Resolve a path to its stored DB `files` row `(path, status, error)` using exact match first, then `normcase`.
+    fn resolve_file_row(&self, path: &str) -> Option<(String, String, Option<String>)> {
+        if let Ok(Some(row)) = self
             .con
-            .prepare_cached("SELECT path FROM files")
-            .and_then(|mut s| s.query_map([], |r| r.get(0)).and_then(|rows| rows.collect()))
-            .unwrap_or_default();
-        // Indexed paths are real paths: compare them as text first, and resolve each one only if none matches.
-        let mut files: Vec<&String> = indexed.iter().filter(|p| normcase(p) == target).collect();
-        if files.is_empty() {
-            files = indexed.iter().filter(|p| canonical(p) == target).collect();
+            .prepare_cached("SELECT path, status, error FROM files WHERE path=?1")
+            .and_then(|mut s| s.query_row([path], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional())
+        {
+            return Some(row);
         }
-        let mut ids = vec![];
-        for file in files {
+        let target = canonical(path);
+        let mut st = self.con.prepare_cached("SELECT path, status, error FROM files").ok()?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?))).ok()?;
+        let found = rows.filter_map(Result::ok).find(|(p, _, _)| normcase(p) == target);
+        found
+    }
+
+    /// The passage ids of ``path``: one file, or several files and folders separated by newlines (a newline can't be in
+    /// a Windows path). A folder stands for every indexed file below it. Matched the way paths are compared everywhere
+    /// else; an exact file match needs no scan.
+    pub fn scope(&self, path: &str) -> Scope {
+        let mut files: Vec<String> = vec![];
+        let mut wanted: Vec<String> = vec![];
+        for part in scope_parts(path) {
+            let exact = self
+                .con
+                .prepare_cached("SELECT path FROM files WHERE path=?1")
+                .and_then(|mut s| s.query_row([part], |r| r.get::<_, String>(0)).optional());
+            match exact {
+                Ok(Some(p)) => files.push(p),
+                _ => wanted.push(canonical(part)),
+            }
+        }
+        if !wanted.is_empty() {
+            let sep = if cfg!(windows) { '\\' } else { '/' };
+            let prefixes: Vec<String> = wanted.iter().map(|w| format!("{}{sep}", w.trim_end_matches(sep))).collect();
+            let indexed: Vec<String> = self
+                .con
+                .prepare_cached("SELECT path FROM files")
+                .and_then(|mut s| s.query_map([], |r| r.get(0)).and_then(|rows| rows.collect()))
+                .unwrap_or_default();
+            files.extend(indexed.into_iter().filter(|p| {
+                let p = normcase(p);
+                wanted.contains(&p) || prefixes.iter().any(|w| p.starts_with(w.as_str()))
+            }));
+        }
+        let mut ids = std::collections::HashSet::new();
+        for file in &files {
             if let Ok(mut s) = self.con.prepare_cached("SELECT id FROM segments WHERE path=?1") {
                 if let Ok(rows) = s.query_map([file], |r| r.get::<_, i64>(0)) {
                     ids.extend(rows.filter_map(Result::ok));
                 }
             }
         }
-        Scope { json: serde_json::to_string(&ids).unwrap(), ids: ids.into_iter().collect(), target }
+        let mut listed: Vec<i64> = ids.iter().copied().collect();
+        listed.sort_unstable();
+        Scope { json: serde_json::to_string(&listed).unwrap(), ids }
+    }
+
+    /// The mean of a file's stored vectors (text passages, or its pictures when it has no text): what "find similar"
+    /// searches with. None when the file has no vectors yet.
+    pub fn file_vector(&self, path: &str) -> Option<Vec<f32>> {
+        let ids: Vec<i64> = self.scope(path).ids.into_iter().collect();
+        let mut vectors = self.vectors_for(&ids).into_values();
+        let mut sum = vectors.next()?;
+        for v in vectors.filter(|v| !v.is_empty()) {
+            if v.len() == sum.len() {
+                sum.iter_mut().zip(&v).for_each(|(a, b)| *a += b);
+            }
+        }
+        let norm = sum.iter().map(|x| x * x).sum::<f32>().sqrt();
+        (norm > 0.0).then(|| sum.iter().map(|x| x / norm).collect())
     }
 
     /// Candidate passages for answering ``query``: keyword and meaning matches, ``pool`` of each, fused by reciprocal
@@ -607,7 +812,7 @@ impl Index {
         let scope = path.map(|p| self.scope(p));
         let profile = QueryProfile::new(query);
         let keyword = self.keyword(query, pool, scope.as_ref());
-        let (semantic, _) = self.semantic(query, pool, meaning, band, scope.as_ref(), false); // answers need text
+        let (semantic, _) = self.semantic(query, pool, meaning, band, scope.as_ref(), None, false); // answers need text
         let phrases = self.phrases(&profile, pool, scope.as_ref());
         let ordered = Self::fuse(&keyword, &semantic, &phrases, profile.semantic_weight);
         let ids: Vec<i64> = ordered.iter().map(|(id, _)| *id).collect();
@@ -629,7 +834,7 @@ impl Index {
             if kind == "file" || kind == "picture" {
                 continue;
             }
-            if scope.as_ref().is_some_and(|s| canonical(file) != s.target) {
+            if scope.as_ref().is_some_and(|s| !s.ids.contains(&id)) {
                 continue;
             }
             let Some(folder) = self.place(file) else { continue };
@@ -674,42 +879,53 @@ impl Index {
             .unwrap_or_default()
     }
 
-    /// {segment id: unit vector} for the passages that have one (for diversity among an answer's sources).
+    /// {segment id: unit vector} for the passages that have one (queries SQLite directly, no full matrix load).
     pub fn vectors_for(&self, ids: &[i64]) -> HashMap<i64, Vec<f32>> {
-        if self.load_matrix().is_err() {
-            return HashMap::new();
-        }
-        let matrix = self.matrix.borrow();
-        let Some(matrix) = matrix.as_ref().filter(|m| m.dim > 0) else { return HashMap::new() };
-        let wanted: std::collections::HashSet<i64> = ids.iter().copied().collect();
         let mut out = HashMap::new();
-        for (row, id) in matrix.ids.iter().enumerate() {
-            if wanted.contains(id) {
-                out.insert(*id, matrix.data[row * matrix.dim..(row + 1) * matrix.dim].to_vec());
+        for batch in ids.chunks(500) {
+            let marks = vec!["?"; batch.len()].join(",");
+            let sql = format!("SELECT segment_id, vector FROM vectors WHERE segment_id IN ({marks})");
+            let Ok(mut statement) = self.con.prepare(&sql) else { continue };
+            let Ok(rows) = statement.query_map(rusqlite::params_from_iter(batch), |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))) else {
+                continue;
+            };
+            for (id, blob) in rows.flatten() {
+                if blob.len() % 4 != 0 || blob.is_empty() {
+                    continue;
+                }
+                let vec: Vec<f32> = blob.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+                out.insert(id, vec);
             }
         }
         out
     }
 }
 
-/// Every row's dot product with ``vector`` (rows of ``dim`` numbers); split over threads for a large index.
-fn dot_all(data: &[f32], vector: &[f32], dim: usize) -> Vec<f32> {
-    let rows = data.len() / dim;
+/// Every quantized row's dot product with ``vector`` (rows of ``dim`` i8 values scaled per row); split over threads
+/// for a large index.
+fn dot_all(data: &[i8], scales: &[f32], vector: &[f32], dim: usize) -> Vec<f32> {
+    let rows = scales.len();
     let mut scores = vec![0f32; rows];
-    let dot = |row: &[f32]| row.iter().zip(vector).map(|(a, b)| a * b).sum::<f32>();
+    let dot = |row: &[i8], scale: f32| -> f32 {
+        let mut acc = 0.0_f32;
+        for (&a, &b) in row.iter().zip(vector) {
+            acc += (a as f32) * b;
+        }
+        acc * scale
+    };
     let threads = if rows > 50_000 { std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8) } else { 1 };
     if threads == 1 {
-        for (score, row) in scores.iter_mut().zip(data.chunks_exact(dim)) {
-            *score = dot(row);
+        for ((score, row), &scale) in scores.iter_mut().zip(data.chunks_exact(dim)).zip(scales) {
+            *score = dot(row, scale);
         }
         return scores;
     }
     let per = rows.div_ceil(threads);
     std::thread::scope(|scope| {
-        for (out, rows) in scores.chunks_mut(per).zip(data.chunks(per * dim)) {
+        for ((out, rows), scale_chunk) in scores.chunks_mut(per).zip(data.chunks(per * dim)).zip(scales.chunks(per)) {
             scope.spawn(move || {
-                for (score, row) in out.iter_mut().zip(rows.chunks_exact(dim)) {
-                    *score = dot(row);
+                for ((score, row), &scale) in out.iter_mut().zip(rows.chunks_exact(dim)).zip(scale_chunk) {
+                    *score = dot(row, scale);
                 }
             });
         }
@@ -747,22 +963,19 @@ impl Index {
         if !realpath(Path::new(path)).is_file() {
             return Err("File not found — it may have been moved or deleted".into());
         }
-        let status: Option<(String, Option<String>)> = self
-            .con
-            .query_row("SELECT status, error FROM files WHERE path=?1", [path], |r| Ok((r.get(0)?, r.get(1)?)))
-            .ok();
-        match status {
+        let status = self.resolve_file_row(path);
+        let db_path = match status {
             None => return Err("This file is not indexed yet.".into()),
-            Some((s, _)) if s == "pending" => return Err("This file is still being indexed — its text is not read yet.".into()),
-            Some((s, error)) if s != "ok" => return Err(error.unwrap_or_else(|| "This file has no searchable text".into())),
-            _ => {}
-        }
+            Some((_, ref s, _)) if s == "pending" => return Err("This file is still being indexed — its text is not read yet.".into()),
+            Some((_, ref s, error)) if s != "ok" => return Err(error.unwrap_or_else(|| "This file has no searchable text".into())),
+            Some((db_path, _, _)) => db_path,
+        };
         let mut statement = self
             .con
             .prepare_cached("SELECT id, kind, text, location FROM segments WHERE path=?1 ORDER BY ord")
             .map_err(|e| e.to_string())?;
         let passages: Vec<(i64, String, String, Map<String, Value>)> = statement
-            .query_map([path], |r| {
+            .query_map([&db_path], |r| {
                 let loc: Option<String> = r.get(3)?;
                 let loc = loc.and_then(|l| serde_json::from_str::<Value>(&l).ok()).and_then(|v| v.as_object().cloned());
                 Ok((r.get(0)?, r.get(1)?, r.get::<_, Option<String>>(2)?.unwrap_or_default(), loc.unwrap_or_default()))

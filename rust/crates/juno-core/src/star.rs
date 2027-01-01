@@ -4,12 +4,16 @@
 //! USES of them on DAYS different days the panel may show one line under itself, at most TIMES times, GAP apart.
 //! A click on it, the star or the ×, ends it for good. Nothing is sent anywhere: the star opens the GitHub page.
 
+use std::fs::{File, OpenOptions};
 use std::path::Path;
+use std::sync::{LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-pub const PAGE: &str = "https://github.com/ScriptSage1/Juno";
+pub const REPO: &str = "shn-riyaz/Juno";
+pub const PAGE: &str = "https://github.com/shn-riyaz/Juno";
+static STATE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 const USES: u32 = 10;
 const DAYS: u32 = 3;
 const TIMES: u32 = 3;
@@ -58,19 +62,33 @@ fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+fn lock_state(home: &Path) -> Option<File> {
+    let _ = std::fs::create_dir_all(home);
+    let file = OpenOptions::new().create(true).append(true).read(true).open(home.join("star.lock")).ok()?;
+    file.lock().ok()?;
+    Some(file)
+}
+
 fn load(home: &Path) -> State {
     std::fs::read_to_string(home.join("star.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
 }
 
 fn save(home: &Path, state: &State) -> bool {
-    let temp = home.join("star.tmp");
-    std::fs::create_dir_all(home).is_ok()
+    let tid = format!("{:?}", std::thread::current().id()).replace(['(', ')'], "");
+    let temp = home.join(format!("star.{}.{tid}.tmp", std::process::id()));
+    let ok = std::fs::create_dir_all(home).is_ok()
         && std::fs::write(&temp, serde_json::to_string_pretty(state).unwrap_or_default()).is_ok()
-        && std::fs::rename(&temp, home.join("star.json")).is_ok()
+        && std::fs::rename(&temp, home.join("star.json")).is_ok();
+    if !ok {
+        let _ = std::fs::remove_file(&temp);
+    }
+    ok
 }
 
 /// A file was opened from Juno.
 pub fn used(home: &Path) {
+    let _held = STATE_LOCK.lock().unwrap();
+    let _lock = lock_state(home);
     let mut state = load(home);
     if state.used(now()) {
         save(home, &state);
@@ -84,6 +102,8 @@ pub fn due(home: &Path) -> bool {
 /// Remembers that the line is being shown; false when that cannot be saved (then it must not show, or it would
 /// come back every time).
 pub fn shown(home: &Path) -> bool {
+    let _held = STATE_LOCK.lock().unwrap();
+    let _lock = lock_state(home);
     let mut state = load(home);
     state.shown += 1;
     state.last_shown = now();
@@ -92,6 +112,8 @@ pub fn shown(home: &Path) -> bool {
 
 /// The star or the × was clicked: never again.
 pub fn done(home: &Path) {
+    let _held = STATE_LOCK.lock().unwrap();
+    let _lock = lock_state(home);
     let mut state = load(home);
     state.done = true;
     save(home, &state);

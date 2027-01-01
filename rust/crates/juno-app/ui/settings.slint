@@ -45,11 +45,14 @@ export struct AccountRow {
 export struct FolderRow {
     name: string,
     path: string,
+    count: string,
+    mode: string,
 }
 
 export global Prefs {
     in-out property <int> page;
     in-out property <bool> to-keys;       // open Advanced scrolled down to the API keys
+    in-out property <bool> recording-hotkey;
     in property <string> notice;          // the last change's result, under the page list
     in property <bool> notice-bad;
     // General
@@ -81,6 +84,7 @@ export global Prefs {
     in property <string> meaning-button;
     in property <string> meaning-confirm;
     in property <bool> ocr-enabled;
+    in property <bool> native-ocr;
     in property <bool> picture-search;
     in property <string> picture-caption;
     in property <bool> code-search;
@@ -89,6 +93,17 @@ export global Prefs {
     in property <bool> beyond;
     in property <bool> save-chats;
     in property <string> chats-place;
+    // AI tools
+    in property <bool> mcp-paused;
+    // Privacy & Windows
+    in property <bool> clip-memory;
+    in property <bool> personal-sources;
+    in property <bool> ocr-on-gpu;
+    in property <string> clip-expire-label: "30 days";
+    in property <string> clip-counts: "0 clips · 0 screenshots";
+    in property <bool> game-auto-pause: true;
+    in property <bool> eco-qos: true;
+    in property <bool> context-menu;
     // Advanced
     in property <int> device-index;       // Auto | CPU only
     in property <int> embed-device-index;
@@ -110,7 +125,7 @@ export global Prefs {
 
     callback set-bool(string, bool);      // a settings.json key (or start-login) and its new value
     callback choose(string, int);         // theme | device | embed_device, and the option chosen
-    callback step(string, int);           // keep | video, and −1 or +1
+    callback step(string, int);           // keep | video | clip-expire, and −1 or +1
     callback action(string);              // a button: add-folder, remove-folder:N, open-chats, meaning, meaning-yes, …
     callback hotkey-pressed(string, bool, bool, bool, bool); // key, Ctrl, Alt, Shift, Win
     callback set-text(string, string);    // compatible_base_url and its new value
@@ -203,12 +218,12 @@ component IndexingRow inherits Rectangle {
         value: Prefs.index-fraction;
         still: Prefs.reduce-motion;
         opacity: 0;
-        visible: self.opacity > 0; // hidden, its animation costs nothing
+        visible: self.opacity > 0;
         states [
             working when Prefs.indexing: {
                 opacity: 1;
-                in { animate opacity { duration: 150ms; } }
-                out { animate opacity { delay: 350ms; duration: 300ms; } }
+                in { animate opacity { duration: Prefs.reduce-motion ? 0ms : 150ms; } }
+                out { animate opacity { delay: Prefs.reduce-motion ? 0ms : 350ms; duration: Prefs.reduce-motion ? 0ms : 300ms; } }
             }
         ]
     }
@@ -216,8 +231,7 @@ component IndexingRow inherits Rectangle {
 
 // Windows blocks the search engine: why, what still works, and what can be done.
 component EngineBlocked inherits Rectangle {
-    // placed by hand: in a layout, wrapped text is measured at another width than it gets
-    height: words.y + words.height + 12px + 30px + 14px;
+    height: words.y + words.height + 10px + 30px + 12px;
     BlockedShield { x: 16px; y: 13px; stroke: Theme.dark ? #ffc466 : #a86400; }
     Text {
         x: 38px;
@@ -241,20 +255,21 @@ component EngineBlocked inherits Rectangle {
     }
     HorizontalLayout {
         x: 38px;
-        y: words.y + words.height + 12px;
-        width: self.preferred-width;
+        y: words.y + words.height + 10px;
+        width: parent.width - 54px;
         height: 30px;
-        spacing: 8px;
-        if Prefs.engine-smart: PillButton { label: "Open Smart App Control…"; primary: true; clicked => { Prefs.action("engine:windows"); } }
-        PillButton { label: Prefs.engine-busy ? "Trying…" : "Try again"; clicked => { Prefs.action("engine:retry"); } }
+        spacing: 6px;
+        alignment: start;
+        if Prefs.engine-smart: PillButton { label: "Smart App Control…"; compact: true; primary: true; clicked => { Prefs.action("engine:windows"); } }
+        PillButton { label: Prefs.engine-busy ? "Trying…" : "Try again"; compact: true; clicked => { Prefs.action("engine:retry"); } }
         VerticalLayout {
             alignment: center;
-            padding-left: 6px;
-            LinkButton { text: "VirusTotal results"; clicked => { Prefs.action("engine:scan"); } }
+            padding-left: 4px;
+            LinkButton { text: "VirusTotal"; clicked => { Prefs.action("engine:scan"); } }
         }
         VerticalLayout {
             alignment: center;
-            padding-left: 6px;
+            padding-left: 4px;
             LinkButton { text: "Learn more"; clicked => { Prefs.action("engine:help"); } }
         }
     }
@@ -314,8 +329,12 @@ export component HotkeyBox inherits Rectangle {
         clicked => { keys.focus(); }
     }
     keys := FocusScope {
+        changed has-focus => {
+            Prefs.recording-hotkey = self.has-focus;
+        }
         key-pressed(event) => {
             if event.text == Key.Escape || event.text == Key.Tab {
+                Prefs.recording-hotkey = false;
                 self.clear-focus();
                 return accept;
             }
@@ -323,6 +342,7 @@ export component HotkeyBox inherits Rectangle {
                 || event.text == Key.Alt || event.text == Key.AltGr || event.text == Key.Meta || event.text == Key.MetaR {
                 return accept; // a modifier alone: wait for the key
             }
+            Prefs.recording-hotkey = false;
             Prefs.hotkey-pressed(event.text, event.modifiers.control, event.modifiers.alt, event.modifiers.shift, event.modifiers.meta);
             self.clear-focus();
             accept
@@ -381,10 +401,11 @@ component AccountLine inherits Rectangle {
     }
 }
 
-// A one-line text box (a key is typed hidden).
+// A one-line text box (a key is typed hidden). Never clobbers user input while focused.
 component Field inherits Rectangle {
     in property <string> placeholder;
     in property <bool> secret;
+    in property <string> source-text;
     in-out property <string> text <=> input.text;
     callback accepted(string);
     height: 30px;
@@ -392,6 +413,17 @@ component Field inherits Rectangle {
     background: Theme.fill;
     border-width: 1px;
     border-color: input.has-focus ? Theme.accent : Theme.separator;
+    clip: true;
+    init => {
+        if !secret {
+            input.text = root.source-text;
+        }
+    }
+    changed source-text => {
+        if !secret && !input.has-focus {
+            input.text = root.source-text;
+        }
+    }
     if input.text == "": Text {
         x: 10px;
         text: placeholder;
@@ -409,7 +441,7 @@ component Field inherits Rectangle {
         input-type: secret ? InputType.password : InputType.text;
         accepted => { root.accepted(self.text); }
         changed has-focus => {
-            if !self.has-focus && !secret { root.accepted(self.text); }  // an address is kept when you click away
+            if !self.has-focus && !secret { root.accepted(self.text); }
         }
     }
     public function grab-focus() { input.focus(); }
@@ -443,14 +475,14 @@ component KeyEntry inherits Rectangle {
 export component SettingsView inherits Rectangle {
     property <[string]> pages: ["General", "Folders", "Search", "Ask Juno", "AI tools", "Advanced"];
     property <int> shown-page: Prefs.page;
-    changed shown-page => { page.viewport-y = 0; }
-    property <length> keys-room: page.viewport-height - page.height;
+    changed shown-page => { page.content-y = 0; }
+    property <length> keys-room: page.content-height - page.height;
     property <bool> to-keys: Prefs.to-keys;
     changed keys-room => { self.scroll-to-keys(); }
     changed to-keys => { self.scroll-to-keys(); }
     function scroll-to-keys() {
         if Prefs.to-keys && Prefs.page == 5 && self.keys-room > 0 {
-            page.viewport-y = -self.keys-room;  // the API keys are the last section
+            page.content-y = -self.keys-room;
             Prefs.to-keys = false;
         }
     }
@@ -493,20 +525,19 @@ export component SettingsView inherits Rectangle {
     }
 
     Rectangle {
-        // a thin scroll bar, only when the page is longer than its space
         x: parent.width - 8px;
         width: 4px;
         border-radius: 2px;
         background: Theme.fill-strong;
-        visible: page.viewport-height > page.height;
-        height: max(24px, page.height * page.height / max(1px, page.viewport-height));
-        y: (page.height - self.height) * (-page.viewport-y / max(1px, page.viewport-height - page.height));
+        visible: page.content-height > page.height;
+        height: max(24px, page.height * page.height / max(1px, page.content-height));
+        y: (page.height - self.height) * (-page.content-y / max(1px, page.content-height - page.height));
     }
     page := Flickable {
         x: 196px;
         width: parent.width - 196px;
         height: parent.height;
-        viewport-height: content.preferred-height;
+        content-height: content.preferred-height;
         content := VerticalLayout {
             width: page.width;
             padding-top: 14px;
@@ -563,7 +594,13 @@ export component SettingsView inherits Rectangle {
                         PillButton { label: "Start"; clicked => { Prefs.action("run-setup"); } }
                     }
                 }
-                Text { text: Prefs.version; color: Theme.tertiary; font-size: 11.5px; }
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: 10px;
+                    Text { text: Prefs.version; color: Theme.tertiary; font-size: 11.5px; }
+                    Text { text: "·"; color: Theme.tertiary; font-size: 11.5px; }
+                    Text { text: "Made with Slint"; color: Theme.tertiary; font-size: 11.5px; }
+                }
             }
 
             // ---------------------------------------------------------- Folders
@@ -579,13 +616,20 @@ export component SettingsView inherits Rectangle {
                     for folder[i] in Prefs.folders: SettingRow {
                         title: folder.name;
                         caption: folder.path;
+                        note: folder.count != "" ? (folder.mode != "" ? folder.count + " · " + folder.mode : folder.count) : folder.mode;
                         line: i < Prefs.folders.length - 1;
-                        PillButton { label: "Remove"; clicked => { Prefs.action("remove-folder:" + i); } }
+                        PillButton { label: "Remove"; clicked => { Prefs.action("remove-folder:" + folder.path); } }
                     }
                 }
                 HorizontalLayout {
+                    spacing: 12px;
                     alignment: start;
-                    LinkButton { text: "Add a folder…"; clicked => { Prefs.action("add-folder"); } }
+                    VerticalLayout {
+                        alignment: center;
+                        LinkButton { text: "Add a folder…"; clicked => { Prefs.action("add-folder"); } }
+                    }
+                    if Prefs.folders.length > 0: PillButton { label: "Rescan"; compact: true; clicked => { Prefs.action("rescan"); } }
+                    if Prefs.folders.length > 0: PillButton { label: "Rebuild index"; compact: true; clicked => { Prefs.action("rebuild"); } }
                 }
                 if Prefs.folders.length > 0 || Prefs.indexing: Group {
                     IndexingRow { }
@@ -637,6 +681,24 @@ export component SettingsView inherits Rectangle {
                     title: "Read text in pictures and videos";
                     caption: "Photos, screenshots, scanned pages and video frames";
                     Toggle { checked: Prefs.ocr-enabled; toggled(on) => { Prefs.set-bool("ocr_enabled", on); } }
+                }
+                SettingRow {
+                    title: "Read pictures on the graphics card";
+                    caption: "Uses DirectML, which works with Intel, AMD and NVIDIA cards. Off: the processor";
+                    Toggle {
+                        checked: Prefs.ocr-on-gpu;
+                        enabled: Prefs.ocr-enabled;
+                        toggled(on) => { Prefs.set-bool("ocr_device", on); }
+                    }
+                }
+                SettingRow {
+                    title: "Use Windows built-in OCR";
+                    caption: "When Juno's own text-reading models are missing. Less accurate, nothing to download";
+                    Toggle {
+                        checked: Prefs.native-ocr;
+                        enabled: Prefs.ocr-enabled;
+                        toggled(on) => { Prefs.set-bool("native_ocr", on); }
+                    }
                 }
                 SettingRow {
                     title: "Find pictures by what they show";
@@ -705,6 +767,14 @@ export component SettingsView inherits Rectangle {
                     color: Theme.secondary;
                     font-size: 12px;
                     wrap: word-wrap;
+                }
+                Group {
+                    SettingRow {
+                        title: "Pause AI tool access";
+                        caption: "Temporarily block all MCP searches and reads without removing connections";
+                        line: false;
+                        Toggle { checked: Prefs.mcp-paused; toggled(on) => { Prefs.set-bool("mcp_paused", on); } }
+                    }
                 }
                 Group {
                     for tool[i] in Prefs.tools: SettingRow {
@@ -780,6 +850,42 @@ export component SettingsView inherits Rectangle {
                         Stepper { label: Prefs.keep-label; step(d) => { Prefs.step("keep", d); } }
                     }
                 }
+                Heading { text: "Privacy & Windows"; }
+                Group {
+                    SettingRow {
+                        title: "Clipboard & screenshot memory";
+                        caption: "Opt-in local memory in memory.sqlite. Honors password-manager privacy flags and filters secrets.";
+                        note: Prefs.clip-counts;
+                        Toggle { checked: Prefs.clip-memory; toggled(on) => { Prefs.set-bool("clip_memory", on); } }
+                    }
+                    SettingRow {
+                        title: "Forget saved clips after";
+                        caption: "Entries older than this are pruned automatically";
+                        Stepper { label: Prefs.clip-expire-label; step(d) => { Prefs.step("clip-expire", d); } }
+                        PillButton { label: "Clear memory"; compact: true; clicked => { Prefs.action("clear-memory"); } }
+                    }
+                    SettingRow {
+                        title: "Bookmarks & sticky notes";
+                        caption: "Finds Chrome, Edge and Brave bookmarks and Windows sticky notes in the search bar. AI tools never see them.";
+                        Toggle { checked: Prefs.personal-sources; toggled(on) => { Prefs.set-bool("personal_sources", on); } }
+                    }
+                    SettingRow {
+                        title: "Pause during fullscreen games & calls";
+                        caption: "Background indexing waits while a fullscreen app, a presentation or a call (Zoom, Teams, Discord…) is on";
+                        Toggle { checked: Prefs.game-auto-pause; toggled(on) => { Prefs.set-bool("game_auto_pause", on); } }
+                    }
+                    SettingRow {
+                        title: "Efficiency mode (EcoQoS)";
+                        caption: "Runs background indexing on efficiency cores with low I/O priority";
+                        Toggle { checked: Prefs.eco-qos; toggled(on) => { Prefs.set-bool("eco_qos", on); } }
+                    }
+                    SettingRow {
+                        title: "Explorer context menu";
+                        caption: "Adds “Ask Juno about this” and “Find similar files” when right-clicking";
+                        line: false;
+                        Toggle { checked: Prefs.context-menu; toggled(on) => { Prefs.set-bool("context_menu", on); } }
+                    }
+                }
                 Heading { text: "Model files"; }
                 Group {
                     for model[i] in Prefs.models: VerticalLayout {
@@ -840,7 +946,7 @@ export component SettingsView inherits Rectangle {
                             x: 16px;
                             y: 0;
                             width: parent.width - 32px;
-                            text: Prefs.server-url;
+                            source-text: Prefs.server-url;
                             placeholder: "Server address, e.g. https://openrouter.ai/api/v1 or http://localhost:1234/v1";
                             accepted(t) => { Prefs.set-text("compatible_base_url", t); }
                         }

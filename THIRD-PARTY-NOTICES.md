@@ -65,19 +65,42 @@ The model files are not part of this repository. EmbeddingGemma 2 (search) and g
 published by Google; their terms (the Gemma Terms of Use, or Apache-2.0 if the model card says so) must be checked on
 each model card before the files are offered for download.
 
-The release zip ships the EmbeddingGemma 2 text model (`models\embeddinggemma-2\embeddinggemma-2-text-q8_0.gguf`, an
-8-bit GGUF conversion of [EmbeddingGemma 2](https://huggingface.co/google/embeddinggemma-2) by Google DeepMind) with
-its licence, `LICENSE-Apache-2.0.txt`, in the same folder. Use of the model must follow the
+The Windows release zip does **not** bundle EmbeddingGemma 2. First-run setup (and Settings → Advanced → Model files)
+offers the EmbeddingGemma 2 text model (`embeddinggemma-2-text-q8_0.gguf`, an 8-bit GGUF conversion of
+[EmbeddingGemma 2](https://huggingface.co/google/embeddinggemma-2) by Google DeepMind) and the optional picture
+projector (`embeddinggemma-2-mmproj.gguf`) for download, each verified by SHA-256 before use. Use of the models must
+follow the Apache License 2.0 terms and the
 [Gemma Prohibited Use Policy](https://ai.google.dev/gemma/prohibited_use_policy). Juno is not affiliated with Google.
+
+## UI framework (Windows)
+
+**Made with Slint.** The Windows desktop interface is built with [Slint](https://slint.dev) under the Slint
+Royalty-Free License (see the [Slint licensing terms](https://github.com/slint-ui/slint/blob/master/LICENSE.md)).
+
+## Reading code and emails (Windows)
+
+Functions and calls in source code are read with [tree-sitter](https://github.com/tree-sitter/tree-sitter) and its
+grammars for Rust, TypeScript, JavaScript, Go and C# (MIT License; Copyright (c) 2018 Max Brunsfeld, and the authors of
+each grammar). Saved emails are read with [mail-parser](https://github.com/stalwartlabs/mail-parser) (Apache-2.0 or MIT)
+and [cfb](https://github.com/mdsteele/rust-cfb) (MIT License; Copyright (c) 2017 Matthew D. Steele).
 
 ## Reading text in pictures
 
-The Windows release reads text in pictures, videos and scans with three OCR models from
+The Windows app falls back to `Windows.Media.Ocr`, which is part of Windows and not in the release zip, when the models
+below are missing; screenshot memory uses it first.
+
+Juno uses three OCR models from
 [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR) (PP-OCRv6 detection and recognition, and the PP-OCR text
 direction classifier) as converted to ONNX by [RapidOCR](https://github.com/RapidAI/RapidOCR); both projects publish
-them under the Apache License 2.0. They ship in the `ocr` folder beside `Juno.exe`. The models run in
-[ONNX Runtime](https://github.com/microsoft/onnxruntime) (MIT License), built into `Juno.exe`, which uses
-`DirectML.dll` ([DirectML](https://github.com/microsoft/DirectML), MIT License) for the graphics card.
+them under the Apache License 2.0. The models run in [ONNX Runtime](https://github.com/microsoft/onnxruntime) (MIT
+License), which can use `DirectML.dll` ([DirectML](https://github.com/microsoft/DirectML), MIT License) when present
+for the graphics card.
+
+## Optional ffmpeg
+
+Video frame extraction can optionally use `ffmpeg.exe` from [FFmpeg](https://ffmpeg.org) when provided next to
+`Juno.exe` (via `build-windows.py --ffmpeg`) or installed on `PATH`. FFmpeg is not part of this repository; if
+distributed alongside Juno, check the licence (LGPL or GPL) of the specific FFmpeg build you include.
 
 ## Provider logos
 

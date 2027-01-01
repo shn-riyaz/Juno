@@ -19,7 +19,7 @@ use std::io::Read;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use regex::Regex;
@@ -239,9 +239,22 @@ fn command(home: &Path) -> Result<PathBuf, ServerError> {
     program_dir(home).map(|d| d.join(SERVER)).ok_or_else(|| other("The search engine (llama.cpp) is not installed"))
 }
 
+fn run_engine_checked(home: &Path, args: &[&str]) -> Result<String, ServerError> {
+    let out = hidden(Command::new(command(home)?).args(args).stdin(Stdio::null())).output().map_err(|e| match blocked::from_error(&e) {
+        Some(block) => ServerError::Blocked(block),
+        None => other(format!("Could not run the search engine: {e}")),
+    })?;
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    if !out.status.success() {
+        if let Some(block) = blocked::from_exit(Some(out.status), &text) {
+            return Err(ServerError::Blocked(block));
+        }
+    }
+    Ok(text)
+}
+
 fn run_engine(home: &Path, args: &[&str]) -> Option<String> {
-    let out = hidden(Command::new(command(home).ok()?).args(args).stdin(Stdio::null())).output().ok()?;
-    Some(format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+    run_engine_checked(home, args).ok()
 }
 
 #[derive(Debug, Clone)]
@@ -252,16 +265,23 @@ pub struct Device {
     pub free_mib: u64,
 }
 
-/// The engine's devices (``llama-server --list-devices``); empty: no usable graphics driver.
-pub fn devices(home: &Path) -> Vec<Device> {
+fn parse_devices(text: &str) -> Vec<Device> {
     static LINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*(\S+):\s*(.+?)\s*\((\d+)\s*MiB,\s*(\d+)\s*MiB free\)\s*$").unwrap());
-    let Some(text) = run_engine(home, &["--list-devices"]) else { return vec![] };
     text.lines()
         .filter_map(|line| {
             let m = LINE.captures(line)?;
             Some(Device { id: m[1].to_string(), name: m[2].to_string(), total_mib: m[3].parse().ok()?, free_mib: m[4].parse().ok()? })
         })
         .collect()
+}
+
+fn devices_checked(home: &Path) -> Result<Vec<Device>, ServerError> {
+    Ok(parse_devices(&run_engine_checked(home, &["--list-devices"])?))
+}
+
+/// The engine's devices (``llama-server --list-devices``); empty: no usable graphics driver.
+pub fn devices(home: &Path) -> Vec<Device> {
+    devices_checked(home).unwrap_or_default()
 }
 
 /// The engine's build ('b12318'), asked once per process.
@@ -333,6 +353,9 @@ mod win {
                         std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
                     ) != 0;
                 if !ok {
+                    if !handle.is_null() {
+                        CloseHandle(handle);
+                    }
                     return Err(format!("Could not create a job object (error {})", std::io::Error::last_os_error()));
                 }
                 *job = Some(Job(handle)); // never closed: Windows closes it, and ends the servers, when this process ends
@@ -519,7 +542,17 @@ impl Server {
             {
                 use std::os::windows::io::AsRawHandle;
                 if let Err(error) = win::tie_to_owner(child.as_raw_handle() as _) {
-                    let _ = child.kill();
+                    let ended = child.try_wait().ok().flatten();
+                    if ended.is_some() {
+                        last = std::fs::read_to_string(&log_path).unwrap_or_default();
+                        last = last.chars().rev().take(2000).collect::<Vec<_>>().into_iter().rev().collect();
+                        if let Some(block) = blocked::from_exit(ended, &last) {
+                            return Err(ServerError::Blocked(block));
+                        }
+                    } else {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
                     return Err(other(error));
                 }
             }
@@ -693,9 +726,7 @@ fn live_record(home: &Path, role: &str) -> Option<Map<String, Value>> {
 
 // ------------------------------------------------------------- the runtime
 
-/// The servers of one data folder, as this process sees them.
-pub struct Runtime {
-    home: PathBuf,
+struct RuntimeConfig {
     search_on_gpu: bool,
     embed_device: String,
     answer_device: String,
@@ -703,10 +734,38 @@ pub struct Runtime {
     keep_alive_seconds: u64,
     index_threads: usize,
     memory_limit_percent: Option<u64>,
+}
+
+impl RuntimeConfig {
+    fn from_settings(settings: &Settings) -> RuntimeConfig {
+        RuntimeConfig {
+            search_on_gpu: settings.search_on_gpu,
+            embed_device: settings.embed_device.clone(),
+            answer_device: settings.device.clone(),
+            answer_context: settings.answer_context.clamp(2048, 131072),
+            keep_alive_seconds: settings.keep_alive_minutes.clamp(5, 24 * 60) * 60,
+            index_threads: settings.index_threads,
+            memory_limit_percent: settings.memory_limit_percent,
+        }
+    }
+}
+
+#[derive(Default)]
+struct ReaperState {
+    deadlines: HashMap<String, (u64, Instant)>,
+    started: bool,
+    shutdown: bool,
+}
+
+/// The servers of one data folder, as this process sees them.
+pub struct Runtime {
+    home: PathBuf,
+    config: Mutex<RuntimeConfig>,
     clients: Mutex<HashMap<String, Arc<Client>>>,
     failures: Mutex<HashMap<String, Vec<Instant>>>,
     forced_cpu: Mutex<Vec<String>>,
     linger: Mutex<HashMap<String, u64>>, // role → generation of the pending linger (a newer use cancels it)
+    reaper: Arc<(Mutex<ReaperState>, Condvar)>,
     role_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     status: Mutex<Option<Box<dyn Fn(Option<&str>) + Send + Sync>>>,
     /// Windows blocked the engine, and when it was last tried.
@@ -718,22 +777,36 @@ impl Runtime {
     pub fn new(settings: &Settings) -> Arc<Runtime> {
         Arc::new(Runtime {
             home: settings.home.clone(),
-            search_on_gpu: settings.search_on_gpu,
-            embed_device: settings.embed_device.clone(),
-            answer_device: settings.device.clone(),
-            answer_context: settings.answer_context.clamp(2048, 131072),
-            keep_alive_seconds: settings.keep_alive_minutes.clamp(5, 24 * 60) * 60,
-            index_threads: settings.index_threads,
-            memory_limit_percent: settings.memory_limit_percent,
+            config: Mutex::new(RuntimeConfig::from_settings(settings)),
             clients: Default::default(),
             failures: Default::default(),
             forced_cpu: Default::default(),
             linger: Default::default(),
+            reaper: Arc::new((Mutex::new(ReaperState::default()), Condvar::new())),
             role_locks: Default::default(),
             status: Mutex::new(None),
             blocked: Mutex::new(None),
             block_hook: Mutex::new(None),
         })
+    }
+
+    /// Updates live settings; stops the search server if ``search_on_gpu`` changed.
+    pub fn update_settings(&self, settings: &Settings) {
+        let next = RuntimeConfig::from_settings(settings);
+        let search_gpu_changed = {
+            let mut cfg = self.config.lock().unwrap();
+            let changed = cfg.search_on_gpu != next.search_on_gpu;
+            *cfg = next;
+            changed
+        };
+        if search_gpu_changed {
+            self.stop("search");
+        }
+    }
+
+    /// Records a runtime failure for ``role`` (e.g. from ``Local::stream``).
+    pub fn record_failure(&self, role: &str, current: &Client) {
+        self.failed(role, current);
     }
 
     pub fn home(&self) -> &Path {
@@ -787,12 +860,13 @@ impl Runtime {
     }
 
     pub fn small_job(&self) -> (usize, usize) {
-        if self.search_on_gpu { SMALL_JOB_GPU } else { SMALL_JOB_CPU }
+        if self.config.lock().unwrap().search_on_gpu { SMALL_JOB_GPU } else { SMALL_JOB_CPU }
     }
 
     fn index_threads(&self) -> usize {
-        if self.index_threads > 0 {
-            self.index_threads
+        let configured = self.config.lock().unwrap().index_threads;
+        if configured > 0 {
+            configured
         } else {
             std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).saturating_sub(2).max(1)
         }
@@ -801,33 +875,41 @@ impl Runtime {
     /// The memory budget check (only when settings set memory_limit_percent, as off the Mac in Python).
     /// The keep-alive time (settings' keep_alive_minutes): how long a server idles before it sleeps or stops.
     pub fn keep_alive(&self) -> Duration {
-        Duration::from_secs(self.keep_alive_seconds)
+        Duration::from_secs(self.config.lock().unwrap().keep_alive_seconds)
     }
 
     /// The answer model's context in tokens, shortened when the memory budget is tight.
     fn answer_tokens(&self) -> i64 {
+        let (answer_context, memory_limit_percent) = {
+            let cfg = self.config.lock().unwrap();
+            (cfg.answer_context, cfg.memory_limit_percent)
+        };
         #[cfg(windows)]
-        if let (Some(percent), Some(total)) = (self.memory_limit_percent, win::total_memory_mib()) {
+        if let (Some(percent), Some(total)) = (memory_limit_percent, win::total_memory_mib()) {
             let room = (total * percent.clamp(5, 100) / 100).saturating_sub(APP_OVERHEAD_MIB);
             if room < ANSWER_NEED_MIB {
-                return self.answer_context.min(if room >= 3300 { 4096 } else { 2048 });
+                return answer_context.min(if room >= 3300 { 4096 } else { 2048 });
             }
         }
-        self.answer_context
+        let _ = memory_limit_percent;
+        answer_context
     }
 
     /// Whether the memory budget leaves room for the picture projector.
     fn pictures_fit(&self) -> bool {
+        let memory_limit_percent = self.config.lock().unwrap().memory_limit_percent;
         #[cfg(windows)]
-        if let (Some(percent), Some(total)) = (self.memory_limit_percent, win::total_memory_mib()) {
+        if let (Some(percent), Some(total)) = (memory_limit_percent, win::total_memory_mib()) {
             return (total * percent.clamp(5, 100) / 100).saturating_sub(APP_OVERHEAD_MIB) >= NEED_PICTURES_MIB;
         }
+        let _ = memory_limit_percent;
         true
     }
 
     fn fit_budget(&self, role: &str) -> Result<(), ServerError> {
+        let memory_limit_percent = self.config.lock().unwrap().memory_limit_percent;
         #[cfg(windows)]
-        if let (Some(percent), Some(total)) = (self.memory_limit_percent, win::total_memory_mib()) {
+        if let (Some(percent), Some(total)) = (memory_limit_percent, win::total_memory_mib()) {
             let budget = total * percent.clamp(5, 100) / 100;
             if role == "answer" {
                 if budget.saturating_sub(APP_OVERHEAD_MIB) < 2800 {
@@ -839,12 +921,13 @@ impl Runtime {
                 return Err(other(format!("The search engine needs about {NEED_MIB} MiB, more than the memory limit allows ({budget} MiB)")));
             }
         }
-        let _ = (APP_OVERHEAD_MIB, self.memory_limit_percent, role);
+        let _ = (APP_OVERHEAD_MIB, memory_limit_percent, role);
         Ok(())
     }
 
     /// Command-line arguments for a role (no host, port or key: Server adds those).
     fn args(&self, role: &str, device: &str, mmproj: bool) -> Result<Vec<String>, ServerError> {
+        let keep_alive_seconds = self.config.lock().unwrap().keep_alive_seconds;
         let gpu: Vec<String> = if device != "cpu" {
             vec!["--device".into(), device.into(), "-ngl".into(), "all".into()]
         } else {
@@ -853,7 +936,7 @@ impl Runtime {
         let common: Vec<String> = ["--no-webui", "--offline", "-b", "2048", "-ub", "2048", "--sleep-idle-seconds"]
             .map(String::from)
             .into_iter()
-            .chain([self.keep_alive_seconds.to_string()])
+            .chain([keep_alive_seconds.to_string()])
             .collect();
         if role == "answer" {
             let model = find_answer_model(&self.home).ok_or_else(|| other("The answer model (gemma3:4b) is not downloaded"))?;
@@ -866,7 +949,7 @@ impl Runtime {
         let model = find_model(&self.home).ok_or_else(|| other("The search model (EmbeddingGemma 2) is not downloaded"))?;
         let mut args: Vec<String> = vec!["-m".into(), model.to_string_lossy().into_owned(), "--embedding".into()];
         args.extend(["--no-webui", "--offline", "-b", "2048", "-ub", "2048", "--sleep-idle-seconds"].map(String::from));
-        args.push(self.keep_alive_seconds.to_string());
+        args.push(keep_alive_seconds.to_string());
         if mmproj {
             let projector = find_picture_model(&self.home).ok_or_else(|| other("The picture part of the search model is not downloaded"))?;
             args.extend(["--mmproj".into(), projector.to_string_lossy().into_owned()]);
@@ -902,10 +985,11 @@ impl Runtime {
         if self.forced_cpu.lock().unwrap().iter().any(|r| r == role) {
             return false;
         }
+        let cfg = self.config.lock().unwrap();
         match role {
-            "search" => self.search_on_gpu,
-            "answer" => self.answer_device != "cpu",
-            _ => self.embed_device != "cpu",
+            "search" => cfg.search_on_gpu,
+            "answer" => cfg.answer_device != "cpu",
+            _ => cfg.embed_device != "cpu",
         }
     }
 
@@ -936,16 +1020,20 @@ impl Runtime {
     }
 
     /// (device, reason): the device with the most memory, if it is usable and has room.
-    fn best_gpu(&self, need: u64) -> (Option<Device>, String) {
-        let found = devices(&self.home);
-        let Some(best) = found.into_iter().max_by_key(|d| d.total_mib) else { return (None, "no usable graphics card".into()) };
+    fn best_gpu(&self, need: u64) -> Result<(Option<Device>, String), ServerError> {
+        let found = match devices_checked(&self.home) {
+            Ok(list) => list,
+            Err(ServerError::Blocked(b)) => return Err(ServerError::Blocked(b)),
+            Err(_) => return Ok((None, "no usable graphics card".into())),
+        };
+        let Some(best) = found.into_iter().max_by_key(|d| d.total_mib) else { return Ok((None, "no usable graphics card".into())) };
         if best.total_mib < MIN_GPU_MIB {
-            return (None, "the graphics card has less than 1 GB of memory".into());
+            return Ok((None, "the graphics card has less than 1 GB of memory".into()));
         }
         if best.free_mib < need + GPU_MARGIN_MIB {
-            return (None, format!("not enough free graphics memory ({} MiB free)", best.free_mib));
+            return Ok((None, format!("not enough free graphics memory ({} MiB free)", best.free_mib)));
         }
-        (Some(best), String::new())
+        Ok((Some(best), String::new()))
     }
 
     /// Starts a server for ``role`` (the caller holds the role's lock). On the GPU only after the graphics check
@@ -954,7 +1042,7 @@ impl Runtime {
     fn start(&self, role: &str, pictures: bool) -> Result<Server, ServerError> {
         if self.wants_gpu(role) {
             let need = if role == "answer" { ANSWER_NEED_MIB } else if pictures { NEED_PICTURES_MIB } else { NEED_MIB };
-            let (device, reason) = self.best_gpu(need);
+            let (device, reason) = self.best_gpu(need)?;
             match device {
                 Some(device) => match self.gpu_verdict(&device) {
                     None if role == "index" => {
@@ -964,10 +1052,12 @@ impl Runtime {
                     }
                     None if role == "answer" => match Server::start(role, &self.home, self.args(role, &device.id, pictures)?, &device.id, pictures) {
                         Ok(server) => return Ok(server),
+                        Err(ServerError::Blocked(b)) => return Err(ServerError::Blocked(b)),
                         Err(error) => eprintln!("{role} server could not start on the graphics card ({error}); using the CPU"),
                     },
                     Some(v) if v["passed"].as_bool() == Some(true) => match Server::start(role, &self.home, self.args(role, &device.id, pictures)?, &device.id, pictures) {
                         Ok(server) => return Ok(server),
+                        Err(ServerError::Blocked(b)) => return Err(ServerError::Blocked(b)),
                         Err(error) => eprintln!("{role} server could not start on the graphics card ({error}); using the CPU"),
                     },
                     _ => {}
@@ -986,6 +1076,7 @@ impl Runtime {
         let result = (|| {
             let server = match Server::start("index", &self.home, self.args("index", &device.id, pictures)?, &device.id, pictures) {
                 Ok(server) => server,
+                Err(ServerError::Blocked(b)) => return Err(ServerError::Blocked(b)),
                 Err(_) => return Ok(None), // could not start on the card: the CPU this time, the check next time
             };
             let client = Client::from_record("index", &server.record, None);
@@ -1015,6 +1106,7 @@ impl Runtime {
         let lock = self.role_lock(role);
         let _held = lock.lock().unwrap();
         self.linger.lock().unwrap().entry(role.into()).and_modify(|g| *g += 1); // cancels a pending linger
+        self.reaper.0.lock().unwrap().deadlines.remove(role);
         let current = self.clients.lock().unwrap().get(role).cloned();
         if let Some(current) = &current {
             if !fresh && current.usable_for(pictures) {
@@ -1130,17 +1222,47 @@ impl Runtime {
             *g += 1;
             *g
         };
-        let (me, role) = (self.clone(), role.to_string());
-        std::thread::spawn(move || {
-            std::thread::sleep(after);
-            let lock = me.role_lock(&role);
-            let _held = lock.lock().unwrap();
-            if me.linger.lock().unwrap().get(&role) == Some(&generation) {
-                if let Some(client) = me.clients.lock().unwrap().remove(&role) {
-                    client.stop();
+        let (lock, cv) = &*self.reaper;
+        let mut state = lock.lock().unwrap();
+        state.deadlines.insert(role.to_string(), (generation, Instant::now() + after));
+        if !state.started {
+            state.started = true;
+            let weak: Weak<Runtime> = Arc::downgrade(self);
+            let reaper = self.reaper.clone();
+            std::thread::spawn(move || {
+                let (lock, cv) = &*reaper;
+                loop {
+                    let expired = {
+                        let mut state = lock.lock().unwrap();
+                        if state.shutdown || weak.strong_count() == 0 {
+                            return;
+                        }
+                        let Some(next) = state.deadlines.values().map(|(_, when)| *when).min() else {
+                            drop(cv.wait(state).unwrap());
+                            continue;
+                        };
+                        let now = Instant::now();
+                        if next > now {
+                            drop(cv.wait_timeout(state, next - now).unwrap());
+                            continue;
+                        }
+                        let due: Vec<String> = state.deadlines.iter().filter(|(_, (_, when))| *when <= now).map(|(r, _)| r.clone()).collect();
+                        due.into_iter().filter_map(|role| state.deadlines.remove(&role).map(|(generation, _)| (role, generation))).collect::<Vec<_>>()
+                    };
+                    let Some(me) = weak.upgrade() else { return };
+                    for (role, generation) in expired {
+                        let role_lock = me.role_lock(&role);
+                        let _held = role_lock.lock().unwrap();
+                        if me.linger.lock().unwrap().get(&role) == Some(&generation) {
+                            if let Some(client) = me.clients.lock().unwrap().remove(&role) {
+                                client.stop();
+                            }
+                        }
+                    }
                 }
-            }
-        });
+            });
+        }
+        cv.notify_one();
     }
 
     /// Makes sure the search server runs and is awake (a tiny request ends its idle sleep).
@@ -1153,6 +1275,7 @@ impl Runtime {
         let lock = self.role_lock(role);
         let _held = lock.lock().unwrap();
         self.linger.lock().unwrap().entry(role.into()).and_modify(|g| *g += 1); // cancels a pending linger
+        self.reaper.0.lock().unwrap().deadlines.remove(role);
         if let Some(client) = self.clients.lock().unwrap().remove(role) {
             client.stop();
         }
@@ -1160,14 +1283,17 @@ impl Runtime {
 
     /// Stops this process's servers (another process's are left alone).
     pub fn stop_all(&self) {
-        for (_, client) in self.clients.lock().unwrap().drain() {
-            client.stop();
+        for role in ["search", "index", "answer"] {
+            self.stop(role);
         }
     }
 }
 
 impl Drop for Runtime {
     fn drop(&mut self) {
+        let (lock, cv) = &*self.reaper;
+        lock.lock().unwrap().shutdown = true;
+        cv.notify_all();
         self.stop_all();
     }
 }

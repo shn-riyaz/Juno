@@ -1110,7 +1110,17 @@ pub fn check(answer: &str, sources: &[Source], question: &str, not_found: &str) 
         ms: pyround(started.elapsed().as_secs_f64() * 1000.0, 1),
     };
     if refused.is_some() {
-        return Checked { answer: not_found.into(), proof, cited: vec![], refused, unverified_text: Some(text), flags: vec![] };
+        let clean_rest = if !rest.is_empty() && BEYOND_LINE.replace_all(&rest, "").trim_matches([' ', '*', '_', ':', '\n']).is_empty() {
+            ""
+        } else {
+            rest.trim_start()
+        };
+        let final_answer = if clean_rest.is_empty() {
+            not_found.into()
+        } else {
+            format!("{not_found}\n\n{clean_rest}")
+        };
+        return Checked { answer: final_answer, proof, cited: vec![], refused, unverified_text: Some(text), flags: vec![] };
     }
     let flags = proof
         .units
@@ -1309,8 +1319,8 @@ fn rebuild(answer: &str, units: &mut [Unit], rest: &str, keep: bool) -> (String,
     let lead = out.len() - out.trim_start().len();
     if lead > 0 {
         for unit in units.iter_mut() {
-            unit.new_start -= lead;
-            unit.new_end -= lead;
+            unit.new_start = unit.new_start.saturating_sub(lead);
+            unit.new_end = unit.new_end.saturating_sub(lead);
         }
     }
     (text, order)

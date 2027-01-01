@@ -4,14 +4,20 @@ never raises, and returns the safe default elsewhere."""
 import ctypes
 import logging
 import os
+import subprocess
+import sys
+import time
 
 log = logging.getLogger('juno')
 WINDOWS = os.name == 'nt'
+MAC = sys.platform == 'darwin'
 BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
 NORMAL_PRIORITY_CLASS = 0x00000020
 PROCESS_POWER_THROTTLING = 4  # PROCESS_INFORMATION_CLASS.ProcessPowerThrottling
 POWER_THROTTLING_CURRENT_VERSION = 1
 POWER_THROTTLING_EXECUTION_SPEED = 0x1
+_BATTERY_CACHE_SECONDS = 30.0
+_mac_battery_cache = (0.0, False)
 
 
 def _kernel32():
@@ -45,7 +51,20 @@ class _SystemPowerStatus(ctypes.Structure):
 
 
 def on_battery():
-    """True only when Windows says the PC runs on battery; unknown counts as mains power."""
+    """True only when the OS says the computer runs on battery; unknown counts as mains power."""
+    if MAC:
+        global _mac_battery_cache
+        now = time.monotonic()
+        checked_at, value = _mac_battery_cache
+        if checked_at and now - checked_at < _BATTERY_CACHE_SECONDS:
+            return value
+        try:
+            out = subprocess.run(['pmset', '-g', 'batt'], capture_output=True, text=True, timeout=5)
+            value = 'battery power' in out.stdout.lower()
+        except Exception:
+            value = False
+        _mac_battery_cache = (now, value)
+        return value
     if not WINDOWS:
         return False
     try:

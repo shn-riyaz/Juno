@@ -1,6 +1,6 @@
 [package]
 name = "juno-cli"
-description = "Command-line access to juno-core (search now; indexing and the MCP server as they are ported)"
+description = "Command-line access to juno-core (search, indexing, ask, OCR, code search, memory, and the MCP server)"
 version.workspace = true
 edition.workspace = true
 

@@ -215,7 +215,7 @@ pub fn gather(index: &Index, queries: &[String], meaning: Option<&dyn QueryVecto
 pub fn choose(index: &Index, ranked: &[Candidate], only_path: Option<&str>) -> Vec<Candidate> {
     let ids: Vec<i64> = ranked.iter().map(|c| c.segment_id).collect();
     let vectors = if ranked.is_empty() { HashMap::new() } else { index.vectors_for(&ids) };
-    if only_path.is_some() {
+    if only_path.is_some_and(crate::index::is_single_file) {
         return diversify(ranked, &vectors, SCOPED_CHOSEN, SCOPED_CHOSEN, false);
     }
     diversify(ranked, &vectors, CHOSEN, PER_FILE, true)
@@ -434,6 +434,22 @@ pub fn sanitize(text: &str) -> (String, bool) {
     (lines.join("\n"), flagged || clean != text)
 }
 
+fn sanitize_attr(text: &str) -> String {
+    let (clean, _) = sanitize(text);
+    clean
+        .chars()
+        .map(|c| match c {
+            '"' => '\'',
+            '<' => '‹',
+            '>' => '›',
+            '\r' | '\n' => ' ',
+            other => other,
+        })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
 const SEARCH_RULE: &str = "- First check that the sources hold what the question needs. If they don't (or miss its key part) and other \
 wording might find it in the files, reply with only this one line and nothing else: SEARCH: <up to 3 short \
 searches separated by ;>. Write them in the words the document itself would use: its headings, table or section \
@@ -480,8 +496,15 @@ passage numbers except as [n] citations."
             .into(),
     );
     if let Some(scope) = scope {
-        let name = Path::new(scope).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        rules.push(format!("- The user asked only about the file {name}."));
+        let names: Vec<String> = crate::index::scope_parts(scope)
+            .take(20)
+            .map(|p| sanitize_attr(&Path::new(p).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()))
+            .collect();
+        rules.push(if crate::index::is_single_file(scope) {
+            format!("- The user asked only about the file {}.", names.join(", "))
+        } else {
+            format!("- The user asked only about these files and folders: {}.", names.join(", "))
+        });
     }
     rules.join("\n")
 }
@@ -494,7 +517,12 @@ pub fn format_sources(sources: &[Source]) -> String {
         .iter()
         .map(|s| {
             let (text, _) = sanitize(&s.text);
-            format!("<source id=\"{}\" file=\"{}\" location=\"{}\">\n{text}\n</source>", s.n, s.filename, s.label)
+            format!(
+                "<source id=\"{}\" file=\"{}\" location=\"{}\">\n{text}\n</source>",
+                s.n,
+                sanitize_attr(&s.filename),
+                sanitize_attr(&s.label)
+            )
         })
         .collect();
     format!("<sources>\n{}\n</sources>", blocks.join("\n\n"))
@@ -590,6 +618,10 @@ impl CitationStream {
             position = whole.end();
             let so_far = format!("{}{}", self.text, out.concat());
             let before = so_far.chars().next_back();
+            if before.is_some_and(char::is_alphanumeric) {
+                out.push(whole.as_str().to_string()); // glued to a word, like array[0]: not a citation
+                continue;
+            }
             let mut shown: Vec<usize> = vec![];
             if self.beyond_at.is_none() && !BEYOND_LINE.is_match(&so_far) {
                 for number in Self::parse_numbers(&m[1]) {
@@ -611,8 +643,6 @@ impl CitationStream {
             }
             if !shown.is_empty() {
                 out.push(shown.iter().map(|n| format!("[{n}]")).collect());
-            } else if before.is_some_and(char::is_alphanumeric) && self.beyond_at.is_none() {
-                out.push(whole.as_str().to_string()); // glued to a word, like array[0]: not a citation
             } else if let Some(last) = out.last_mut() {
                 if last.ends_with(' ') {
                     *last = last.trim_end_matches(' ').to_string();
@@ -718,7 +748,8 @@ pub fn parse_searches(reply: &str) -> Option<Vec<String>> {
         .split(&line)
         .map(|part| part.trim().trim_matches(['"', '\'', '`', '*', '<', '>']).split_whitespace().collect::<Vec<_>>().join(" "))
         .collect();
-    Some(searches.into_iter().filter(|q| char_len(q) >= 2).map(|q| first_chars(&q, 120)).take(MAX_SEARCHES).collect())
+    let filtered: Vec<String> = searches.into_iter().filter(|q| char_len(q) >= 2).map(|q| first_chars(&q, 120)).take(MAX_SEARCHES).collect();
+    (!filtered.is_empty()).then_some(filtered)
 }
 
 /// What the panel hears while an answer is made.
@@ -834,18 +865,15 @@ pub fn ask(
         messages.extend(q.history[q.history.len().saturating_sub(4)..].iter().map(|m| Message::new(&m.role, &plain_history(&m.content))));
         messages.push(Message::new("user", question));
         let mut parts = String::new();
-        let statuses = std::cell::RefCell::new(Vec::<String>::new());
+        let on_event = std::cell::RefCell::new(on_event);
         provider.stream(
             &messages,
             &mut |t| {
-                for s in statuses.borrow_mut().drain(..) {
-                    on_event(Event::Status(s));
-                }
                 parts.push_str(t);
-                on_event(Event::Token(t.to_string()));
+                (on_event.borrow_mut())(Event::Token(t.to_string()));
             },
             cancel,
-            &mut |s| statuses.borrow_mut().push(s.to_string()),
+            &mut |s| (on_event.borrow_mut())(Event::Status(s.to_string())),
         )?;
         timings.insert("total".into(), seconds(started));
         return Ok(Answer { answer: parts.trim().into(), small_talk: true, provider: info, cancelled: cancel(), timings, ..Default::default() });
@@ -923,9 +951,20 @@ pub fn ask(
     // Check every sentence against the passages, which also numbers citations again by first appearance.
     static ANY_MARKER: LazyLock<Regex> = LazyLock::new(|| re(r"\[(\d+)\]"));
     let shown: HashMap<usize, usize> = stream.numbers.iter().map(|(n, d)| (*d, *n)).collect();
-    let written = ANY_MARKER
-        .replace_all(stream.text.trim(), |m: &regex::Captures| format!("[{}]", m[1].parse::<usize>().ok().and_then(|d| shown.get(&d)).copied().unwrap_or(0)))
-        .into_owned();
+    let trimmed = stream.text.trim();
+    let body_end = BEYOND_LINE.find(trimmed).map(|m| m.start()).unwrap_or(trimmed.len());
+    let written_body = ANY_MARKER.replace_all(&trimmed[..body_end], |m: &regex::Captures| {
+        let whole = m.get(0).unwrap();
+        let glued = trimmed[..whole.start()].chars().next_back().is_some_and(char::is_alphanumeric);
+        if glued {
+            return whole.as_str().to_string();
+        }
+        match m[1].parse::<usize>().ok().and_then(|d| shown.get(&d)).copied() {
+            Some(n) => format!("[{n}]"),
+            None => whole.as_str().to_string(),
+        }
+    });
+    let written = format!("{written_body}{}", &trimmed[body_end..]);
     let cancelled = cancel();
     let step = Instant::now();
     let checked = proof::check(if cancelled { "" } else { &written }, &sources, question, NOT_FOUND);
@@ -1001,24 +1040,21 @@ fn answer_once(
     } else {
         format!("Reading {} source{}…", sources.len(), if sources.len() != 1 { "s" } else { "" })
     }));
-    let mut show = |text: &str, stream: &mut CitationStream, on_event: &mut dyn FnMut(Event)| {
+    let on_event = std::cell::RefCell::new(on_event);
+    let mut show = |text: &str, stream: &mut CitationStream| {
         first.get_or_insert_with(Instant::now);
         let clean = stream.feed(text);
         for (display, number) in stream.take_cites() {
-            on_event(Event::Cite(Citation::of(by_number[&number], Some(display))));
+            (on_event.borrow_mut())(Event::Cite(Citation::of(by_number[&number], Some(display))));
         }
         if !clean.is_empty() {
-            on_event(Event::Token(clean));
+            (on_event.borrow_mut())(Event::Token(clean));
         }
     };
-    let statuses = std::cell::RefCell::new(Vec::<String>::new());
     {
         let mut token = |text: &str| {
-            for s in statuses.borrow_mut().drain(..) {
-                on_event(Event::Status(s));
-            }
             if open {
-                show(text, &mut stream, on_event);
+                show(text, &mut stream);
                 return;
             }
             held.push_str(text);
@@ -1030,26 +1066,23 @@ fn answer_once(
             } else if char_len(&head) >= 7 || !"search:".starts_with(head.as_str()) {
                 open = true;
                 let text = std::mem::take(&mut held);
-                show(&text, &mut stream, on_event);
+                show(&text, &mut stream);
             }
         };
         let stop = || cancel() || heard.get();
-        let mut status = |s: &str| statuses.borrow_mut().push(s.to_string()); // passed on with the next token
+        let mut status = |s: &str| (on_event.borrow_mut())(Event::Status(s.to_string()));
         provider.stream(messages, &mut token, &stop, &mut status)?;
-    }
-    for s in statuses.into_inner() {
-        on_event(Event::Status(s));
     }
     if !open {
         if let Some(searches) = parse_searches(&held) {
             return Ok((stream, Some(searches)));
         }
         let text = std::mem::take(&mut held);
-        show(&text, &mut stream, on_event); // a very short answer
+        show(&text, &mut stream); // a very short answer
     }
     let tail = stream.finish();
     if !tail.is_empty() {
-        on_event(Event::Token(tail));
+        (on_event.borrow_mut())(Event::Token(tail));
     }
     Ok((stream, None))
 }

@@ -67,9 +67,15 @@ mod com {
         String::from_utf16_lossy(&buffer[..end])
     }
 
+    fn resolved(path: &Path) -> PathBuf {
+        let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        dunce::simplified(&abs).to_path_buf()
+    }
+
     pub fn write(path: &Path, link: &Link) -> Result<(), String> {
         let _com = Apartment::enter()?;
         let (shell, file) = objects()?;
+        let path = resolved(path);
         let fail = |what: &'static str| move |e: windows::core::Error| format!("{what} failed: {e}");
         unsafe {
             shell.SetPath(&HSTRING::from(link.target.as_str())).map_err(fail("SetPath"))?;
@@ -86,6 +92,7 @@ mod com {
     pub fn read(path: &Path) -> Result<Link, String> {
         let _com = Apartment::enter()?;
         let (shell, file) = objects()?;
+        let path = resolved(path);
         let fail = |what: &'static str| move |e: windows::core::Error| format!("{what} failed: {e}");
         let mut buffer = vec![0u16; BUFFER];
         let mut found = Link::default();

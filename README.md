@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/ScriptSage1/Juno/releases/latest"><img src="https://img.shields.io/github/v/release/ScriptSage1/Juno?style=flat-square&label=release&color=ff7a59&labelColor=2b1638" alt="Latest release"></a>
+  <a href="https://github.com/shn-riyaz/Juno/releases/latest"><img src="https://img.shields.io/github/v/release/shn-riyaz/Juno?style=flat-square&label=release&color=ff7a59&labelColor=2b1638" alt="Latest release"></a>
   <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-ff7a59?style=flat-square&labelColor=2b1638" alt="Windows 10 and 11">
   <img src="https://img.shields.io/badge/macOS-12%2B-ff7a59?style=flat-square&labelColor=2b1638" alt="macOS 12 or newer">
   <img src="https://img.shields.io/badge/Windows_app-Rust-ffb38a?style=flat-square&labelColor=2b1638" alt="The Windows app is written in Rust">
@@ -16,8 +16,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/ScriptSage1/Juno/releases/latest"><img src="https://img.shields.io/badge/Download_for-Windows-ff7a59?style=for-the-badge&labelColor=2b1638" alt="Download for Windows"></a>
-  <a href="https://github.com/ScriptSage1/Juno/releases/latest"><img src="https://img.shields.io/badge/Download_for-macOS_(.dmg)-ff7a59?style=for-the-badge&labelColor=2b1638" alt="Download for macOS (.dmg)"></a>
+  <a href="https://github.com/shn-riyaz/Juno/releases/latest"><img src="https://img.shields.io/badge/Download_for-Windows-ff7a59?style=for-the-badge&labelColor=2b1638" alt="Download for Windows"></a>
+  <a href="https://github.com/shn-riyaz/Juno/releases/latest"><img src="https://img.shields.io/badge/Download_for-macOS_(.dmg)-ff7a59?style=for-the-badge&labelColor=2b1638" alt="Download for macOS (.dmg)"></a>
   <a href="#install-on-a-mac"><img src="https://img.shields.io/badge/Mac-install_guide-ffb38a?style=for-the-badge&labelColor=2b1638" alt="Mac install guide"></a>
 </p>
 
@@ -56,7 +56,7 @@
     <td width="50%" valign="top">
       <img src="docs/readme/icon-file.svg" width="40" align="left" alt="">
       <b>Reads inside files.</b><br>
-      Word, PowerPoint, Excel, PDF (scans included, through OCR), text, photos and video frames.
+      Word, PowerPoint, Excel, PDF (scans included, through OCR), saved emails (Windows), text, photos and video frames.
     </td>
   </tr>
   <tr>
@@ -104,20 +104,21 @@ Juno's MCP tools and once using Claude Code's own Glob, Grep, Read and shell.
 
 ## Downloads
 
-Every build is on the [Releases page](https://github.com/ScriptSage1/Juno/releases/latest), under **Assets**.
+Every build is on the [Releases page](https://github.com/shn-riyaz/Juno/releases/latest), under **Assets**.
 The installers are too large for the repository itself, so they live there rather than in a folder of the code.
 
 | Platform | File | Use it for |
 | --- | --- | --- |
-| 🪟 Windows 10/11 (64-bit) | `Juno-<version>-win64.zip` | Unzip and run `Juno.exe` (about 90 MB). |
+| 🪟 Windows 10/11 (64-bit) | `Juno-<version>-win64.zip` | Unzip and run `Juno.exe` (about 94 MB). |
 | 🍎 macOS 12+ (Apple Silicon and Intel) | `Juno-<version>-macos-universal.dmg` | Open it and drag Juno to Applications. |
 | 🍎 macOS 12+ (Apple Silicon and Intel) | `Juno-<version>-macos-universal.zip` | Used by the one-line installer, `install.sh`. |
 
 ## Install on Windows
 
-Download `Juno-<version>-win64.zip` from [Releases](https://github.com/ScriptSage1/Juno/releases), unzip it somewhere it
+Download `Juno-<version>-win64.zip` from [Releases](https://github.com/shn-riyaz/Juno/releases), unzip it somewhere it
 can stay (for example `%LOCALAPPDATA%\Programs\Juno`) and run `Juno.exe`. It needs no Python and no installer: the zip
-holds the app, the [llama.cpp](https://github.com/ggml-org/llama.cpp) engine and the models that read text in pictures.
+holds the app, the [llama.cpp](https://github.com/ggml-org/llama.cpp) engine (with `ggml-rpc.dll` left out) and the
+models that read text in pictures. Text in videos needs [ffmpeg](https://ffmpeg.org) on your PATH.
 Juno adds itself to the Start menu the first time it starts.
 
 > [!WARNING]
@@ -130,16 +131,19 @@ Juno adds itself to the Start menu the first time it starts.
   <img src="docs/media/windows-warning-2.svg" width="400" alt="Illustration of the same message after More info, with Run anyway highlighted: click it next">
 </p>
 
-On 18 December 2026, VirusTotal ran the Juno 0.2.2 zip through 66 virus scanners, Microsoft's included. None flagged it:
+On 18 December 2026, VirusTotal ran an earlier release (the Juno 0.2.2 zip) through 66 virus scanners, Microsoft's
+included. None flagged it:
 [full report](https://www.virustotal.com/gui/file/f1d56c698a4452db44c55d79bee53ba38f842d4ebd32d1cb62d5f7f483a0eb49).
+Newer releases should be verified against their own SHA-256 in the release notes; `ggml-rpc.dll` is excluded from the
+Windows package.
 
 <p align="center">
   <a href="https://www.virustotal.com/gui/file/f1d56c698a4452db44c55d79bee53ba38f842d4ebd32d1cb62d5f7f483a0eb49"><img src="docs/media/virustotal-0.2.2.png" width="640" alt="VirusTotal report for the Juno 0.2.2 zip: 0 of 66, no security vendors flagged this file as malicious"></a>
 </p>
 
-Download Juno only from [Releases](https://github.com/ScriptSage1/Juno/releases), and check the zip against the SHA-256
+Download Juno only from [Releases](https://github.com/shn-riyaz/Juno/releases), and check the zip against the SHA-256
 in its release notes: `Get-FileHash .\Juno-<version>-win64.zip` in PowerShell. Leave your antivirus on: if it names a
-specific threat, don't run the file and [open an issue](https://github.com/ScriptSage1/Juno/issues). With Smart App
+specific threat, don't run the file and [open an issue](https://github.com/shn-riyaz/Juno/issues). With Smart App
 Control turned on there is no **Run anyway**, so Juno can't run on that PC until it is signed.
 
 First-run setup asks which folders to search and offers two downloads, each checked by SHA-256: the search model
@@ -192,7 +196,7 @@ opened" warning) and opens Juno. Run the same line again later to update.
 **Download and install the latest release (nothing else needed):**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/ScriptSage1/Juno/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/shn-riyaz/Juno/main/install.sh | bash
 ```
 
 Files downloaded with curl are not quarantined, so Gatekeeper stays quiet. The script puts `Juno.app` in
@@ -202,20 +206,20 @@ specific release.
 **Clone the repository and install from it:**
 
 ```bash
-git clone https://github.com/ScriptSage1/Juno.git && cd Juno && bash install.sh
+git clone https://github.com/shn-riyaz/Juno.git && cd Juno && bash install.sh
 ```
 
 **From a file you already have.** To install or update from a `.dmg` or `.zip` (a path or a URL), for example one
 shared by a teammate, pass it to the script. It does the same steps and clears the quarantine flag:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/ScriptSage1/Juno/main/install.sh | bash -s -- ~/Downloads/Juno-1.2.3-macos-universal.dmg
+curl -fsSL https://raw.githubusercontent.com/shn-riyaz/Juno/main/install.sh | bash -s -- ~/Downloads/Juno-1.2.3-macos-universal.dmg
 ```
 
 (From a clone: `bash install.sh ~/Downloads/Juno-1.2.3-macos-universal.dmg`.)
 
 **Downloaded the `.dmg`? Install it with one command.** Download `Juno-<version>-macos-universal.dmg` from
-[Releases](https://github.com/ScriptSage1/Juno/releases/latest) (it lands in your Downloads folder), don't open it, and
+[Releases](https://github.com/shn-riyaz/Juno/releases/latest) (it lands in your Downloads folder), don't open it, and
 run this. It takes the newest Juno `.dmg` in Downloads, quits a running Juno, copies `Juno.app` into Applications,
 removes the quarantine and opens it. It needs nothing else, not even an internet connection:
 
@@ -229,7 +233,7 @@ DMG=$(ls -t ~/Downloads/Juno-*-macos-universal.dmg | head -n 1) && xattr -c "$DM
 
 ### By hand
 
-Download `Juno-<version>-macos-universal.dmg` (or `.zip`) from [Releases](https://github.com/ScriptSage1/Juno/releases)
+Download `Juno-<version>-macos-universal.dmg` (or `.zip`) from [Releases](https://github.com/shn-riyaz/Juno/releases)
 and drag Juno to Applications. A browser download is quarantined, so the first launch says Juno "can't be opened":
 
 - right-click Juno.app → **Open** → **Open**, or
@@ -293,16 +297,37 @@ if even that does not fit. Change the share with `"memory_limit_percent"` in `se
 | --- | --- | --- |
 | Open Juno | <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>L</kbd> | <kbd>⌥</kbd>+<kbd>Space</kbd> |
 | Open the selected result | <kbd>Enter</kbd> | <kbd>Enter</kbd> |
-| Show it in its folder | <kbd>Ctrl</kbd>+<kbd>Enter</kbd> | |
-| Filter by kind | not yet in the Rust app | <kbd>⌥</kbd>+<kbd>1</kbd> … <kbd>⌥</kbd>+<kbd>7</kbd> |
-| Filter by date | not yet in the Rust app | <kbd>⌥</kbd>+<kbd>D</kbd> |
+| Show it in its folder | <kbd>Ctrl</kbd>+<kbd>Enter</kbd> | <kbd>⌘</kbd>+<kbd>Enter</kbd> |
+| Filter by kind | <kbd>Alt</kbd>+<kbd>1</kbd> … <kbd>Alt</kbd>+<kbd>7</kbd> | <kbd>⌥</kbd>+<kbd>1</kbd> … <kbd>⌥</kbd>+<kbd>7</kbd> |
+| Filter by date | <kbd>Alt</kbd>+<kbd>D</kbd> | <kbd>⌥</kbd>+<kbd>D</kbd> |
 | Ask | <kbd>Tab</kbd>, or the **Ask Juno** button in the search bar | <kbd>⌘</kbd>+<kbd>2</kbd> or <kbd>Tab</kbd> |
+| Copy the path, look for changed files | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>C</kbd>, <kbd>Ctrl</kbd>+<kbd>R</kbd> | |
 | New chat, chat history | <kbd>Ctrl</kbd>+<kbd>N</kbd>, <kbd>Ctrl</kbd>+<kbd>H</kbd> | |
-| Settings | <kbd>Ctrl</kbd>+<kbd>,</kbd> | <kbd>⌘</kbd>+<kbd>4</kbd> |
+| Settings | <kbd>Ctrl</kbd>+<kbd>,</kbd> | <kbd>⌘</kbd>+<kbd>3</kbd> |
 | Hide the panel | <kbd>Esc</kbd> | <kbd>Esc</kbd> |
 
 On Windows, change the shortcut in Settings → General (or in setup). On a Mac the same keys use <kbd>⌘</kbd> for
 <kbd>Ctrl</kbd> and <kbd>⌥</kbd> for <kbd>Alt</kbd>, and Juno sits in the menu bar instead of the tray.
+
+### Only on Windows
+
+- **Attach by meaning:** press the shortcut while a program's Open or Save window is up, find the file, and press Enter:
+  Juno puts it in that window. Or drag a result out with **Drag out**.
+- **The folder you're in:** with File Explorer in front, `in:here` (or the **in:** button) searches that folder only, and
+  Ask Juno then answers from it only.
+- **Right-click menu** (Settings → Advanced, off by default): **Ask Juno about this** for one or several files or a
+  folder, and **Find similar files in Juno**. On Windows 11 they are under **Show more options**.
+- **Clipboard and screenshot memory** (off by default): copied text, and screenshots that Windows saves in
+  Pictures\Screenshots, can be found again under **Clips**, and by AI tools you allow. What password managers mark as
+  private and text that looks like a key are never kept; entries expire after 30 days (you can change that), and one
+  click clears them. A screenshot that Windows doesn't save as a file isn't seen.
+- **Bookmarks and sticky notes** (off by default): Chrome, Edge and Brave bookmarks and Microsoft Sticky Notes show up
+  below your files. AI tools never get them.
+- **Moved and renamed files** keep what was read from them, also between tracked folders.
+- **Out of the way:** background indexing runs on efficiency cores on Windows 11, and waits while a full-screen app, a
+  presentation or a call in Zoom, Teams, Discord and similar apps is on.
+- **One engine for all AI tools:** while Juno runs, every connected tool is answered by it. Each tool keeps its own
+  permission, and **Pause AI access** in the tray menu stops them all.
 
 ## Connect AI tools (MCP)
 
@@ -325,7 +350,7 @@ Read-only tools, for tracked folders only:
 | --- | --- |
 | `search_files` | Searches your tracked files by keyword and by meaning, and returns passages with where in the file they are. |
 | `read_passage` | Reads the indexed text of one file, starting at the passage a search found. |
-| `search_code` | Searches the code in them (Python, JavaScript, TypeScript, Go, Rust, Java, C, C++, C# and more), combining search by meaning, keywords and symbol names. Each match comes with its file, line range, snippet, and its callers and callees (Python). |
+| `search_code` | Searches the code in them (Python, JavaScript, TypeScript, Go, Rust, Java, C, C++, C# and more), combining search by meaning, keywords and symbol names. Each match comes with its file, line range, snippet, and its callers and callees (Python, Rust, TypeScript, JavaScript, Go and C#). |
 
 `search_code` is on by default; turn it off under Settings → Search → Search code. Juno asks before a tool's first
 search, and logs every call to `mcp_calls.jsonl`.
@@ -341,7 +366,8 @@ python -m juno --status
 ```
 
 The Rust build has `juno-rs` for the same work (`juno-rs index`, `juno-rs search "budget approved"`); run it without
-arguments for the list.
+arguments for the list. `juno-rs` is built from source (`rust\cargo.cmd build --release`) and is not included in the
+Windows release zip.
 
 <p align="center"><img src="docs/readme/divider.svg" width="880" alt=""></p>
 
@@ -394,6 +420,6 @@ with the newest release to say when a newer Juno is out.
 
 ## Contributors
 
-<a href="https://github.com/ScriptSage1/Juno/graphs/contributors">
-  <img src="https://contrib.rocks/image?repo=ScriptSage1/Juno" alt="Contributors to Juno">
+<a href="https://github.com/shn-riyaz/Juno/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=shn-riyaz/Juno" alt="Contributors to Juno">
 </a>

@@ -1,38 +1,36 @@
-//! Settings in the panel (SettingsView in juno/ui.py): fills the Prefs global from settings.json and the model files,
-//! and saves each change at once through juno-core's settings::save_changes (the file Python's Juno shares).
-//!
-//! What a change does right away: the theme, the shortcut, start at sign-in, the folders (the watcher and an indexing
-//! run), model downloads and removals. Indexing reads the settings again at each run, and meaning search at each
-//! query, so those switches count from the next run or search.
+//! Settings in the panel (SettingsView in juno/ui.py): fills the Prefs global from settings.json and cached
+//! background probes, and saves each change at once through juno-core's settings::save_changes.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use juno_core::clip_memory;
+use juno_core::index::canonical;
 use juno_core::models::{self, State};
+use juno_core::paths;
 use juno_core::runtime::Runtime;
 use juno_core::settings::{save_changes, stored};
-use juno_core::Settings;
+use juno_core::win_native;
+use juno_core::{Index, Settings};
 use serde_json::{json, Map, Value};
 use slint::{ComponentHandle, ModelRc, VecModel};
 
 use crate::{FolderRow, ModelRow, Panel, Prefs, Theme};
 
-/// The rows of Advanced → Model files, in order: key, title, what it is for (DOWNLOAD_ROWS in ui.py).
 const FILES: [(&str, &str, &str); 4] = [
     ("embed-text", "Search model", "EmbeddingGemma 2: search by meaning"),
     ("embed-pictures", "Picture search model", "EmbeddingGemma 2: find pictures by what they show"),
     (models::ENGINE, "Engine", "Runs the models on this PC"),
     ("answer", "Answer model", "gemma3:4b: answers on this PC"),
 ];
-/// What search by meaning needs (the Search page's Download button).
 const MEANING_FILES: [&str; 2] = [models::ENGINE, "embed-text"];
-/// Keep models loaded, in minutes (KEEP_LOADED), and the video interval's steps in seconds.
 const KEEP_LOADED: [i64; 9] = [5, 10, 15, 30, 60, 120, 240, 480, 1440];
 const VIDEO_STEPS: [i64; 10] = [2, 5, 10, 15, 20, 30, 45, 60, 90, 120];
+const CLIP_DAYS: [i64; 6] = [1, 7, 14, 30, 90, 365];
 pub const DEFAULT_HOTKEY: &str = if cfg!(target_os = "macos") { "Alt+Space" } else { "Ctrl+Alt+L" };
 
 struct Download {
@@ -46,27 +44,28 @@ struct Page {
     home: PathBuf,
     runtime: Option<Arc<Runtime>>,
     downloads: HashMap<String, Download>,
-    /// the model file whose download or removal is being asked about
+    removing: HashSet<String>,
     confirm: Option<String>,
     meaning_confirm: bool,
-    /// the shortcut's note: why the last combination was not taken
     hotkey_problem: Option<String>,
     shown: Option<Instant>,
+    // Cached results from background probes (never computed on the UI thread).
+    model_states: HashMap<String, Option<State>>,
+    start_login: bool,
+    folder_counts: HashMap<String, usize>,
+    clip_counts: (usize, usize),
+    probe_gen: u64,
 }
 
 thread_local! {
     static PAGE: RefCell<Page> = RefCell::default();
 }
 
-/// What the app does for Settings that only main.rs can (it owns the shortcut, the watcher and indexing).
 pub struct Hooks {
-    /// Registers a new shortcut ('Ctrl+Alt+K'), keeping the old one when it fails.
     pub set_hotkey: Box<dyn Fn(&str) -> Result<(), String>>,
-    /// The tracked folders or auto_index changed: watch the folders again and start an indexing run.
     pub folders_changed: Box<dyn Fn()>,
-    /// A model file arrived or left: searches and indexing pick it up.
     pub models_changed: Box<dyn Fn()>,
-    /// "Run setup again".
+    pub rescan: Box<dyn Fn(bool)>,
     pub run_setup: Box<dyn Fn()>,
 }
 
@@ -78,9 +77,12 @@ pub fn home() -> PathBuf {
     PAGE.with_borrow(|p| p.home.clone())
 }
 
-/// The tracked folders changed (setup): watch them again and index.
 pub fn folders_changed() {
     HOOKS.with_borrow(|h| h.as_ref().map(|h| (h.folders_changed)()));
+}
+
+pub fn set_hotkey_problem(problem: Option<String>) {
+    PAGE.with_borrow_mut(|p| p.hotkey_problem = problem);
 }
 
 fn mb(bytes: u64) -> String {
@@ -109,7 +111,6 @@ fn save_one(ui: &Panel, key: &str, value: Value) -> bool {
     save(ui, changes)
 }
 
-/// Where Settings reads and saves (once, at start, before anything shows).
 pub fn prepare(home: &Path, runtime: Arc<Runtime>) {
     PAGE.with_borrow_mut(|p| {
         p.home = home.to_path_buf();
@@ -121,7 +122,6 @@ pub fn runtime() -> Option<Arc<Runtime>> {
     PAGE.with_borrow(|p| p.runtime.clone())
 }
 
-/// Wires Prefs' callbacks to what they change (once, at start).
 pub fn install(ui: &Panel, hooks: Hooks) {
     HOOKS.with_borrow_mut(|h| *h = Some(hooks));
     crate::tools_ui::install(ui);
@@ -175,7 +175,50 @@ pub fn install(ui: &Panel, hooks: Hooks) {
     });
 }
 
-/// Fills every page from settings.json and the model files (when Settings opens, and after each change).
+/// Refreshes heavy probes (model files, start-at-login shortcut, folder counts, clip counts) off the UI thread.
+pub fn refresh_async(ui: &Panel) {
+    let gen = PAGE.with_borrow_mut(|p| {
+        p.probe_gen += 1;
+        p.probe_gen
+    });
+    let home = home();
+    let weak = ui.as_weak();
+    let _ = std::thread::Builder::new().name("settings probe".into()).spawn(move || {
+        let states: HashMap<String, Option<State>> = FILES
+            .iter()
+            .map(|(key, ..)| (key.to_string(), models::state(&home, key)))
+            .collect();
+        let start_login = juno_core::startup::enabled(None);
+        let settings = Settings::load(&home);
+        let folder_counts: HashMap<String, usize> = Index::open(&settings)
+            .ok()
+            .map(|idx| {
+                idx.folder_file_counts()
+                    .into_iter()
+                    .map(|(root, n)| (canonical(&root), n))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let clip_counts = clip_memory::count(&home);
+        let _ = weak.upgrade_in_event_loop(move |ui| {
+            let fresh = PAGE.with_borrow_mut(|p| {
+                if p.probe_gen != gen {
+                    return false;
+                }
+                p.model_states = states;
+                p.start_login = start_login;
+                p.folder_counts = folder_counts;
+                p.clip_counts = clip_counts;
+                true
+            });
+            if fresh {
+                fill(&ui);
+            }
+        });
+    });
+}
+
+/// Fills every page from settings.json and cached probe state (fast, UI-thread-safe).
 pub fn fill(ui: &Panel) {
     let home = home();
     let s = stored(&home);
@@ -189,14 +232,28 @@ pub fn fill(ui: &Panel) {
         "light" => 2,
         _ => 0,
     });
-    prefs.set_reduce_motion(flag("reduce_motion"));
-    prefs.set_start_login(juno_core::startup::enabled(None));
+    let reduce_motion = flag("reduce_motion");
+    prefs.set_reduce_motion(reduce_motion);
+    ui.global::<Theme>().set_reduce_motion(reduce_motion);
+
+    let (start_login, states, folder_counts, clip_counts, hotkey_problem) = PAGE.with_borrow(|p| {
+        (
+            p.start_login,
+            p.model_states.clone(),
+            p.folder_counts.clone(),
+            p.clip_counts,
+            p.hotkey_problem.clone(),
+        )
+    });
+    prefs.set_start_login(start_login);
     let hotkey = Some(text("hotkey")).filter(|h| !h.is_empty()).unwrap_or_else(|| DEFAULT_HOTKEY.into());
     prefs.set_hotkey(hotkey.into());
-    let problem = PAGE.with_borrow(|p| p.hotkey_problem.clone());
-    prefs.set_hotkey_note(problem.unwrap_or_else(|| "Shows and hides Juno from anywhere. Click the box and press a combination".into()).into());
+    prefs.set_hotkey_note(
+        hotkey_problem
+            .unwrap_or_else(|| "Shows and hides Juno from anywhere. Click the box and press a combination".into())
+            .into(),
+    );
     prefs.set_check_updates(flag("check_updates"));
-    crate::show_update(ui);
     prefs.set_version(format!("Juno {}", juno_core::updates::current()).into());
 
     let folders: Vec<FolderRow> = s
@@ -208,11 +265,21 @@ pub fn fill(ui: &Panel) {
                 .filter_map(Value::as_str)
                 .map(|path| {
                     let name = Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string());
-                    let since = s.get("folder_since").and_then(Value::as_object).is_some_and(|m| {
-                        m.keys().any(|k| juno_core::index::canonical(k) == juno_core::index::canonical(path))
-                    });
-                    let shown = if since { format!("{path} · only new files from when it was added") } else { path.to_string() };
-                    FolderRow { name: name.into(), path: shown.into() }
+                    let key = canonical(path);
+                    let since = s
+                        .get("folder_since")
+                        .and_then(Value::as_object)
+                        .is_some_and(|m| m.keys().any(|k| canonical(k) == key));
+                    let count = folder_counts
+                        .get(&key)
+                        .map(|n| format!("{n} file{}", if *n == 1 { "" } else { "s" }))
+                        .unwrap_or_default();
+                    FolderRow {
+                        name: name.into(),
+                        path: path.into(),
+                        count: count.into(),
+                        mode: if since { "Only new files" } else { "Everything" }.into(),
+                    }
                 })
                 .collect()
         })
@@ -222,10 +289,11 @@ pub fn fill(ui: &Panel) {
     prefs.set_index_on_battery(flag("index_on_battery"));
     prefs.set_index_notifications(flag("index_notifications"));
 
-    let states: HashMap<&str, Option<State>> = FILES.iter().map(|(key, ..)| (*key, models::state(&home, key))).collect();
     prefs.set_embed_enabled(flag("embed_enabled"));
     show_meaning(ui, &states);
     prefs.set_ocr_enabled(flag("ocr_enabled"));
+    prefs.set_native_ocr(flag("native_ocr"));
+    prefs.set_ocr_on_gpu(text("ocr_device") == "gpu");
     prefs.set_picture_search(flag("picture_search"));
     let pictures = states.get("embed-pictures").cloned().flatten();
     prefs.set_picture_caption(
@@ -242,25 +310,62 @@ pub fn fill(ui: &Panel) {
 
     let model = text("model");
     prefs.set_answer_model(
-        if model.is_empty() { "None chosen yet: choose one with the model button in Ask Juno".to_string() } else { format!("{model} · {}", text("provider")) }
-            .into(),
+        if model.is_empty() {
+            "None chosen yet: choose one with the model button in Ask Juno".to_string()
+        } else {
+            format!("{model} · {}", text("provider"))
+        }
+        .into(),
     );
     prefs.set_beyond(flag("answer_beyond_files"));
     prefs.set_save_chats(flag("save_chat_history"));
     prefs.set_chats_place(Settings::load(&home).chats_dir().display().to_string().into());
+
+    prefs.set_mcp_paused(flag("mcp_paused"));
+    prefs.set_clip_memory(flag("clip_memory"));
+    prefs.set_personal_sources(flag("personal_sources"));
+    let expire_days = number("clip_expire_days", 30).max(1);
+    prefs.set_clip_expire_label(format!("{expire_days} day{}", if expire_days == 1 { "" } else { "s" }).into());
+    prefs.set_clip_counts(
+        format!(
+            "{} clip{} · {} screenshot{}",
+            clip_counts.0,
+            if clip_counts.0 == 1 { "" } else { "s" },
+            clip_counts.1,
+            if clip_counts.1 == 1 { "" } else { "s" }
+        )
+        .into(),
+    );
+    prefs.set_game_auto_pause(flag("game_auto_pause"));
+    prefs.set_eco_qos(flag("eco_qos"));
+    prefs.set_context_menu(flag("context_menu") || win_native::context_menu_enabled());
 
     prefs.set_device_index(if text("device") == "cpu" { 1 } else { 0 });
     prefs.set_embed_device_index(if text("embed_device") == "cpu" { 1 } else { 0 });
     prefs.set_search_on_gpu(flag("search_on_gpu"));
     prefs.set_keep_label(duration_text(number("keep_alive_minutes", 5)).into());
     prefs.set_video_label(format!("{} s", number("video_interval", 10)).into());
-    let rows: Vec<ModelRow> = FILES.iter().map(|(key, title, caption)| model_row(key, title, caption, states.get(key).cloned().flatten())).collect();
+    let rows: Vec<ModelRow> = FILES
+        .iter()
+        .map(|(key, title, caption)| model_row(key, title, caption, states.get(*key).cloned().flatten()))
+        .collect();
     prefs.set_models(ModelRc::new(VecModel::from(rows)));
     prefs.set_settings_path(format!("Settings in {}", home.join("settings.json").display()).into());
     crate::tools_ui::fill(ui);
 }
 
-/// Settings → Folders' progress row: what an indexing run is doing, or how the last one ended.
+/// Lightweight update for download progress ticks (200 ms): updates ONLY model rows & meaning caption without
+/// touching tray menu or unrelated settings.
+pub fn update_download_rows(ui: &Panel) {
+    let states = PAGE.with_borrow(|p| p.model_states.clone());
+    show_meaning(ui, &states);
+    let rows: Vec<ModelRow> = FILES
+        .iter()
+        .map(|(key, title, caption)| model_row(key, title, caption, states.get(*key).cloned().flatten()))
+        .collect();
+    ui.global::<Prefs>().set_models(ModelRc::new(VecModel::from(rows)));
+}
+
 pub fn show_indexing(ui: &Panel, report: &crate::indexing::Report) {
     use crate::indexing::Report;
     let prefs = ui.global::<Prefs>();
@@ -275,7 +380,7 @@ pub fn show_indexing(ui: &Panel, report: &crate::indexing::Report) {
             prefs.set_indexing(false);
             prefs.set_index_label(outcome.state.as_str().into());
             prefs.set_index_count("".into());
-            prefs.set_index_fraction(1.0); // the bar fills up, then fades
+            prefs.set_index_fraction(1.0);
         }
     }
 }
@@ -288,11 +393,16 @@ fn duration_text(minutes: i64) -> String {
     format!("{hours} hour{}", if hours == 1 { "" } else { "s" })
 }
 
-fn show_meaning(ui: &Panel, states: &HashMap<&str, Option<State>>) {
+fn show_meaning(ui: &Panel, states: &HashMap<String, Option<State>>) {
     let prefs = ui.global::<Prefs>();
     let (running, done, total, confirm) = PAGE.with_borrow(|p| {
         let running: Vec<&Download> = MEANING_FILES.iter().filter_map(|k| p.downloads.get(*k)).collect();
-        (!running.is_empty(), running.iter().map(|d| d.done).sum::<u64>(), running.iter().map(|d| d.total).sum::<u64>(), p.meaning_confirm)
+        (
+            !running.is_empty(),
+            running.iter().map(|d| d.done).sum::<u64>(),
+            running.iter().map(|d| d.total).sum::<u64>(),
+            p.meaning_confirm,
+        )
     });
     prefs.set_meaning_confirm("".into());
     if running {
@@ -300,10 +410,26 @@ fn show_meaning(ui: &Panel, states: &HashMap<&str, Option<State>>) {
         prefs.set_meaning_button("Cancel".into());
         return;
     }
-    let missing: Vec<State> = MEANING_FILES.iter().filter_map(|k| states.get(k).cloned().flatten()).filter(|s| s.r#where == "missing").collect();
+    let missing: Vec<State> = MEANING_FILES
+        .iter()
+        .filter_map(|k| states.get(*k).cloned().flatten())
+        .filter(|s| s.r#where == "missing")
+        .collect();
     if missing.is_empty() {
+        if states.is_empty() {
+            prefs.set_meaning_caption("Finds files by what they are about".into());
+            prefs.set_meaning_button("".into());
+            return;
+        }
         let blocked = runtime().is_some_and(|r| r.blocked().is_some());
-        prefs.set_meaning_caption(if blocked { "Finds files by what they are about · blocked by Windows" } else { "Finds files by what they are about · ready on this PC" }.into());
+        prefs.set_meaning_caption(
+            if blocked {
+                "Finds files by what they are about · blocked by Windows"
+            } else {
+                "Finds files by what they are about · ready on this PC"
+            }
+            .into(),
+        );
         prefs.set_meaning_button("".into());
         return;
     }
@@ -331,8 +457,19 @@ fn show_meaning(ui: &Panel, states: &HashMap<&str, Option<State>>) {
 }
 
 fn model_row(key: &str, title: &str, caption: &str, state: Option<State>) -> ModelRow {
-    let (download, confirm) = PAGE.with_borrow(|p| (p.downloads.get(key).map(|d| (d.done, d.total)), p.confirm.as_deref() == Some(key)));
+    let (download, removing, confirm) = PAGE.with_borrow(|p| {
+        (
+            p.downloads.get(key).map(|d| (d.done, d.total)),
+            p.removing.contains(key),
+            p.confirm.as_deref() == Some(key),
+        )
+    });
     let mut row = ModelRow { key: key.into(), title: title.into(), caption: caption.into(), ..ModelRow::default() };
+    if removing {
+        row.status = "Removing…".into();
+        row.busy = true;
+        return row;
+    }
     if let Some((done, total)) = download {
         row.status = format!("Downloading… {} of {}", mb(done), mb(total)).into();
         row.button = "Cancel".into();
@@ -341,7 +478,7 @@ fn model_row(key: &str, title: &str, caption: &str, state: Option<State>) -> Mod
         return row;
     }
     let Some(state) = state else {
-        row.status = "Unknown file".into();
+        row.status = "Checking…".into();
         return row;
     };
     let size = mb(state.size);
@@ -360,7 +497,12 @@ fn model_row(key: &str, title: &str, caption: &str, state: Option<State>) -> Mod
         }
         "ollama" => row.status = format!("Using Ollama’s copy · {size}").into(),
         "external" => {
-            row.status = if key == models::ENGINE { "Using a copy set up outside Juno".to_string() } else { format!("Using a copy set up outside Juno · {size}") }.into()
+            row.status = if key == models::ENGINE {
+                "Using a copy set up outside Juno".to_string()
+            } else {
+                format!("Using a copy set up outside Juno · {size}")
+            }
+            .into()
         }
         "included" => row.status = "Came with Juno".into(),
         _ if !state.downloadable => row.status = "Not downloaded · no download offered".into(),
@@ -384,13 +526,17 @@ fn model_row(key: &str, title: &str, caption: &str, state: Option<State>) -> Mod
     row
 }
 
-fn set_bool(ui: &Panel, key: &str, on: bool) {
+pub fn set_bool(ui: &Panel, key: &str, on: bool) {
+    let home = home();
     if key == "start-login" {
         save_one(ui, "start_with_windows_configured", json!(true));
         let weak = ui.as_weak();
         let _ = std::thread::Builder::new().name("sign-in shortcut".into()).spawn(move || {
             let result = if on { juno_core::startup::enable(None).map(|_| ()) } else { juno_core::startup::disable(None) };
             let _ = weak.upgrade_in_event_loop(move |ui| {
+                if result.is_ok() {
+                    PAGE.with_borrow_mut(|p| p.start_login = on);
+                }
                 match result {
                     Ok(()) => notice(&ui, if on { "Juno starts when you sign in" } else { "Juno no longer starts when you sign in" }, false),
                     Err(error) => notice(&ui, &format!("Couldn’t change starting at sign-in: {error}"), true),
@@ -400,10 +546,66 @@ fn set_bool(ui: &Panel, key: &str, on: bool) {
         });
         return;
     }
+    if key == "ocr_device" {
+        save_one(ui, "ocr_device", json!(if on { "gpu" } else { "cpu" })); // used from the next picture on
+        fill(ui);
+        return;
+    }
+    if key == "context_menu" {
+        match std::env::current_exe().map_err(|e| e.to_string()).and_then(|exe| win_native::set_context_menu(&exe, on)) {
+            Ok(()) => {
+                save_one(ui, "context_menu", json!(on));
+                notice(
+                    ui,
+                    if on {
+                        "Added “Ask Juno about this” to Explorer’s context menu"
+                    } else {
+                        "Removed “Ask Juno about this” from Explorer’s context menu"
+                    },
+                    false,
+                );
+            }
+            Err(err) => notice(ui, &format!("Couldn’t update context menu: {err}"), true),
+        }
+        fill(ui);
+        return;
+    }
     if save_one(ui, key, json!(on)) {
-        notice(ui, "", false);
-        if key == "auto_index" {
-            HOOKS.with_borrow(|h| h.as_ref().map(|h| (h.folders_changed)()));
+        match key {
+            "auto_index" => {
+                notice(ui, "", false);
+                HOOKS.with_borrow(|h| h.as_ref().map(|h| (h.folders_changed)()));
+            }
+            "embed_enabled" | "ocr_enabled" | "picture_search" | "code_search" | "index_on_battery" | "native_ocr" => {
+                notice(ui, "", false);
+                HOOKS.with_borrow(|h| h.as_ref().map(|h| (h.models_changed)()));
+            }
+            "check_updates" => {
+                notice(ui, "", false);
+                crate::show_update(ui);
+            }
+            "search_on_gpu" => {
+                if let Some(rt) = runtime() {
+                    rt.update_settings(&Settings::load(&home));
+                }
+                notice(ui, "Updated search device; takes effect on the next search", false);
+            }
+            "clip_memory" => {
+                crate::set_memory_menu(on);
+                if on {
+                    let expire = Settings::load(&home).clip_expire_days;
+                    clip_memory::prune_expired(&home, expire);
+                    notice(ui, "Clipboard memory enabled (secrets & password managers excluded)", false);
+                } else {
+                    notice(ui, "Clipboard memory paused", false);
+                }
+                refresh_async(ui);
+            }
+            "mcp_paused" => {
+                crate::set_mcp_paused_menu(on);
+                notice(ui, if on { "AI tool access paused" } else { "AI tool access resumed" }, false);
+            }
+            _ => notice(ui, "", false),
         }
     }
     fill(ui);
@@ -417,14 +619,18 @@ fn choose(ui: &Panel, key: &str, i: i32) {
             save_one(ui, "theme", json!(value));
         }
         "device" | "embed_device" => {
-            save_one(ui, key, json!(if i == 1 { "cpu" } else { "auto" }));
+            if save_one(ui, key, json!(if i == 1 { "cpu" } else { "auto" })) {
+                if let Some(rt) = runtime() {
+                    rt.update_settings(&Settings::load(&home()));
+                }
+                notice(ui, "Device setting saved; restart running models or Juno to apply immediately", false);
+            }
         }
         _ => {}
     }
     fill(ui);
 }
 
-/// The next value of ``steps`` from ``current`` in direction ``d`` (a value between steps goes to its neighbour).
 fn next_step(steps: &[i64], current: i64, d: i32) -> i64 {
     if d > 0 {
         steps.iter().copied().find(|v| *v > current).unwrap_or(*steps.last().unwrap())
@@ -434,14 +640,30 @@ fn next_step(steps: &[i64], current: i64, d: i32) -> i64 {
 }
 
 fn step(ui: &Panel, key: &str, d: i32) {
-    let s = stored(&home());
+    let home = home();
+    let s = stored(&home);
     let number = |key: &str, default: i64| s.get(key).and_then(Value::as_f64).map(|f| f as i64).unwrap_or(default);
     match key {
         "keep" => {
-            save_one(ui, "keep_alive_minutes", json!(next_step(&KEEP_LOADED, number("keep_alive_minutes", 5), d)));
+            if save_one(ui, "keep_alive_minutes", json!(next_step(&KEEP_LOADED, number("keep_alive_minutes", 5), d))) {
+                if let Some(rt) = runtime() {
+                    rt.update_settings(&Settings::load(&home));
+                }
+                notice(ui, "Keep-alive updated for active models", false);
+            }
         }
         "video" => {
-            save_one(ui, "video_interval", json!(next_step(&VIDEO_STEPS, number("video_interval", 10), d)));
+            if save_one(ui, "video_interval", json!(next_step(&VIDEO_STEPS, number("video_interval", 10), d))) {
+                notice(ui, "Video interval saved; scanning for updates", false);
+                HOOKS.with_borrow(|h| h.as_ref().map(|h| (h.models_changed)()));
+            }
+        }
+        "clip-expire" => {
+            let next = next_step(&CLIP_DAYS, number("clip_expire_days", 30), d);
+            if save_one(ui, "clip_expire_days", json!(next)) {
+                clip_memory::prune_expired(&home, next.max(1) as u64);
+                refresh_async(ui);
+            }
         }
         _ => {}
     }
@@ -451,13 +673,27 @@ fn step(ui: &Panel, key: &str, d: i32) {
 /// 'Ctrl+Alt+K' from a key and its modifiers, or why it cannot be the shortcut.
 pub fn spelling(key: &str, ctrl: bool, alt: bool, shift: bool, win: bool) -> Result<String, String> {
     let mut chars = key.chars();
-    let (Some(c), None) = (chars.next(), chars.next()) else { return Err("Use a letter, a number, Space or F1–F12 with Ctrl, Alt or Win".into()) };
+    let (Some(c), None) = (chars.next(), chars.next()) else {
+        return Err("Use a letter, a number, Space or F1–F12 with Ctrl, Alt or Win".into());
+    };
     let name = match c {
-        // Slint's function keys are private-use characters from U+F704 (F1)
         '\u{f704}'..='\u{f70f}' => format!("F{}", c as u32 - 0xf704 + 1),
         ' ' => "Space".into(),
+        '!' => "1".into(),
+        '@' => "2".into(),
+        '#' => "3".into(),
+        '$' => "4".into(),
+        '%' => "5".into(),
+        '^' => "6".into(),
+        '&' => "7".into(),
+        '*' => "8".into(),
+        '(' => "9".into(),
+        ')' => "0".into(),
+        // Reject Backspace (\u{0008}), Tab (\u{0009}), Enter (\u{000a}/\u{000d}), Escape (\u{001b}) explicitly.
+        '\u{0008}' | '\u{0009}' | '\u{000a}' | '\u{000d}' | '\u{001b}' => {
+            return Err("Use a letter, a number, Space or F1–F12 with Ctrl, Alt or Win".into());
+        }
         c if c.is_ascii_alphanumeric() => c.to_ascii_uppercase().to_string(),
-        // with Ctrl held, a letter may arrive as its control character
         c if (c as u32) >= 1 && (c as u32) <= 26 => char::from(b'A' + (c as u8) - 1).to_string(),
         _ => return Err("Use a letter, a number, Space or F1–F12 with Ctrl, Alt or Win".into()),
     };
@@ -504,12 +740,22 @@ fn change_hotkey(ui: &Panel, text: &str) {
 }
 
 fn tracked(home: &Path) -> Vec<String> {
-    stored(home).get("tracked_folders").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default()
+    stored(home)
+        .get("tracked_folders")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect())
+        .unwrap_or_default()
 }
 
-/// Adds ``folder`` to the tracked folders; ``since``: only its new files from now on. Why not, when it cannot be.
+/// Adds ``folder`` to the tracked folders; checks forbidden system/root paths and chat-history overlap.
 pub fn track(home: &Path, folder: &Path, since: Option<f64>) -> Result<(), String> {
-    use juno_core::index::canonical;
+    if let Some(reason) = paths::forbidden_reason(folder, Some(home)) {
+        return Err(reason);
+    }
+    let chats_dir = Settings::load(home).chats_dir();
+    if let Some(reason) = paths::chats_overlap_reason(folder, &chats_dir) {
+        return Err(reason);
+    }
     let path = folder.to_string_lossy().to_string();
     let key = canonical(&path);
     let folders = tracked(home);
@@ -519,10 +765,10 @@ pub fn track(home: &Path, folder: &Path, since: Option<f64>) -> Result<(), Strin
         if other_key == key {
             return Err(format!("Juno already tracks {}", name(other)));
         }
-        if key.starts_with(&format!("{}\\", other_key.trim_end_matches('\\'))) || key.starts_with(&format!("{}/", other_key.trim_end_matches('/'))) {
+        if paths::is_within(Path::new(other), folder) {
             return Err(format!("{} is inside {}, which Juno already tracks", name(&path), name(other)));
         }
-        if other_key.starts_with(&format!("{}\\", key.trim_end_matches('\\'))) || other_key.starts_with(&format!("{}/", key.trim_end_matches('/'))) {
+        if paths::is_within(folder, Path::new(other)) {
             return Err(format!("{} contains {}, which Juno already tracks: remove that one first", name(&path), name(other)));
         }
     }
@@ -538,14 +784,20 @@ pub fn track(home: &Path, folder: &Path, since: Option<f64>) -> Result<(), Strin
     save_changes(home, &changes).map_err(|e| e.to_string())
 }
 
-/// Stops tracking the ``i``th folder (and forgets its folder_since entry); its name.
-fn untrack(home: &Path, i: usize) -> Result<String, String> {
-    use juno_core::index::canonical;
+/// Stops tracking a folder matched by path (or legacy index fallback).
+fn untrack_by_key(home: &Path, key: &str) -> Result<String, String> {
     let mut folders = tracked(home);
-    if i >= folders.len() {
+    let idx = if let Some(pos) = folders.iter().position(|f| canonical(f) == canonical(key)) {
+        pos
+    } else if let Ok(i) = key.parse::<usize>() {
+        if i >= folders.len() {
+            return Err("That folder is no longer tracked".into());
+        }
+        i
+    } else {
         return Err("That folder is no longer tracked".into());
-    }
-    let gone = folders.remove(i);
+    };
+    let gone = folders.remove(idx);
     let mut since = stored(home).get("folder_since").and_then(Value::as_object).cloned().unwrap_or_default();
     since.retain(|k, _| canonical(k) != canonical(&gone));
     let mut changes = Map::new();
@@ -563,6 +815,22 @@ fn action(ui: &Panel, what: &str) {
         "get-update" => crate::updates::open_page(),
         "engine" => crate::engine::action(ui, key),
         "run-setup" => HOOKS.with_borrow(|h| h.as_ref().map(|h| (h.run_setup)())).unwrap_or(()),
+        "rescan" => {
+            HOOKS.with_borrow(|h| h.as_ref().map(|h| (h.rescan)(false)));
+            notice(ui, "Rescanning tracked folders…", false);
+        }
+        "rebuild" => {
+            HOOKS.with_borrow(|h| h.as_ref().map(|h| (h.rescan)(true)));
+            notice(ui, "Rebuilding index from scratch…", false);
+        }
+        "clear-memory" => match clip_memory::clear_all(&home) {
+            Ok(n) => {
+                PAGE.with_borrow_mut(|p| p.clip_counts = (0, 0));
+                notice(ui, &format!("Cleared {n} saved memor{}", if n == 1 { "y" } else { "ies" }), false);
+                fill(ui);
+            }
+            Err(err) => notice(ui, &format!("Couldn’t clear memory: {err}"), true),
+        },
         "add-folder" => {
             crate::dialogs::pick_folder(ui, "Add a folder to Juno", move |ui, folder| {
                 match track(&home, &folder, None) {
@@ -574,10 +842,11 @@ fn action(ui: &Panel, what: &str) {
                     Err(problem) => notice(ui, &problem, true),
                 }
                 fill(ui);
+                refresh_async(ui);
             });
         }
         "remove-folder" => {
-            match key.parse::<usize>().map_err(|e| e.to_string()).and_then(|i| untrack(&home, i)) {
+            match untrack_by_key(&home, key) {
                 Ok(name) => {
                     notice(ui, &format!("Stopped tracking {name}"), false);
                     HOOKS.with_borrow(|h| h.as_ref().map(|h| (h.folders_changed)()));
@@ -585,14 +854,19 @@ fn action(ui: &Panel, what: &str) {
                 Err(problem) => notice(ui, &problem, true),
             }
             fill(ui);
+            refresh_async(ui);
         }
         "open-chats" => {
             let folder = Settings::load(&home).chats_dir();
             let _ = std::fs::create_dir_all(&folder);
-            crate::open_file(&folder.to_string_lossy());
+            if let Err(err) = crate::open_file(&folder.to_string_lossy(), None) {
+                notice(ui, &err, true);
+            }
         }
         "meaning" => {
-            let running: Vec<String> = PAGE.with_borrow(|p| MEANING_FILES.iter().filter(|k| p.downloads.contains_key(**k)).map(|k| k.to_string()).collect());
+            let running: Vec<String> = PAGE.with_borrow(|p| {
+                MEANING_FILES.iter().filter(|k| p.downloads.contains_key(**k)).map(|k| k.to_string()).collect()
+            });
             if running.is_empty() {
                 PAGE.with_borrow_mut(|p| p.meaning_confirm = true);
             } else {
@@ -605,11 +879,17 @@ fn action(ui: &Panel, what: &str) {
         "meaning-yes" => {
             PAGE.with_borrow_mut(|p| p.meaning_confirm = false);
             for key in MEANING_FILES {
-                if models::state(&home, key).is_some_and(|s| s.r#where == "missing" && s.downloadable) {
+                let can = PAGE.with_borrow(|p| {
+                    p.model_states
+                        .get(key)
+                        .and_then(|s| s.as_ref())
+                        .is_some_and(|s| s.r#where == "missing" && s.downloadable)
+                });
+                if can {
                     start_download(ui, key);
                 }
             }
-            fill(ui);
+            update_download_rows(ui);
         }
         "meaning-no" => {
             PAGE.with_borrow_mut(|p| p.meaning_confirm = false);
@@ -621,20 +901,21 @@ fn action(ui: &Panel, what: &str) {
             } else {
                 PAGE.with_borrow_mut(|p| p.confirm = Some(key.to_string()));
             }
-            fill(ui);
+            update_download_rows(ui);
         }
         "file-no" => {
             PAGE.with_borrow_mut(|p| p.confirm = None);
-            fill(ui);
+            update_download_rows(ui);
         }
         "file-yes" => {
             PAGE.with_borrow_mut(|p| p.confirm = None);
-            match models::state(&home, key) {
+            let state = PAGE.with_borrow(|p| p.model_states.get(key).cloned().flatten());
+            match state {
                 Some(state) if state.r#where == "juno" => remove_file(ui, key),
                 Some(state) if state.r#where == "missing" && state.downloadable => start_download(ui, key),
                 _ => {}
             }
-            fill(ui);
+            update_download_rows(ui);
         }
         _ => {
             crate::tools_ui::action(ui, verb, key);
@@ -650,7 +931,6 @@ fn cancel(key: &str) {
     });
 }
 
-/// Downloads ``key`` on a thread of its own; the rows follow its progress.
 pub fn start_download(ui: &Panel, key: &str) {
     if PAGE.with_borrow(|p| p.downloads.contains_key(key)) {
         return;
@@ -675,7 +955,7 @@ pub fn start_download(ui: &Panel, key: &str) {
                         }
                     });
                     if PAGE.with_borrow(|p| p.shown.is_some()) {
-                        fill(&ui);
+                        update_download_rows(&ui);
                     }
                     if let Some(line) = download_status().filter(|_| !crate::INDEXING.with(|i| i.get())) {
                         ui.set_status(format!("● {line}").into());
@@ -683,7 +963,6 @@ pub fn start_download(ui: &Panel, key: &str) {
                 });
             }
         };
-        // a failure inside the download (even a panic) must reach the row, not leave it at "Downloading… 0 MB"
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if key == models::ENGINE {
                 models::download_engine(&home, &mut progress, &cancel)
@@ -703,12 +982,15 @@ pub fn start_download(ui: &Panel, key: &str) {
                 Err(error) => notice(&ui, &format!("{title}: {error}"), !matches!(error, models::DownloadError::Cancelled)),
             }
             crate::refresh_status(&ui);
-            fill(&ui);
+            refresh_async(&ui);
         });
     });
 }
 
 fn remove_file(ui: &Panel, key: &str) {
+    if !PAGE.with_borrow_mut(|p| p.removing.insert(key.to_string())) {
+        return; // double-click guard
+    }
     let (home, key, weak) = (home(), key.to_string(), ui.as_weak());
     let runtime = PAGE.with_borrow(|p| p.runtime.clone());
     let _ = std::thread::Builder::new().name("remove model".into()).spawn(move || {
@@ -718,20 +1000,18 @@ fn remove_file(ui: &Panel, key: &str) {
             models::remove(&home, &key, runtime.as_deref())
         };
         let _ = weak.upgrade_in_event_loop(move |ui| {
+            PAGE.with_borrow_mut(|p| p.removing.remove(&key));
             let title = FILES.iter().find(|f| f.0 == key).map(|f| f.1).unwrap_or("The file");
             match result {
-                Ok(_) => {
-                    notice(&ui, &format!("{title}: removed"), false);
-                    HOOKS.with_borrow(|h| h.as_ref().map(|h| (h.models_changed)()));
-                }
+                Ok(_) => notice(&ui, &format!("{title}: removed"), false),
                 Err(error) => notice(&ui, &format!("{title}: {error}"), true),
             }
-            fill(&ui);
+            // No spurious reindex after removing a model file; just refresh displayed states.
+            refresh_async(&ui);
         });
     });
 }
 
-/// Settings opens (or closes): the pages are filled when it opens.
 pub fn shown(ui: &Panel, open: bool) {
     PAGE.with_borrow_mut(|p| {
         p.shown = open.then(Instant::now);
@@ -744,10 +1024,10 @@ pub fn shown(ui: &Panel, open: bool) {
         notice(ui, "", false);
         crate::tools_ui::refresh(ui);
         fill(ui);
+        refresh_async(ui);
     }
 }
 
-/// A line for the footer while files download (DOWNLOADS.status_text in ui.py), or None.
 pub fn download_status() -> Option<String> {
     PAGE.with_borrow(|p| {
         if p.downloads.is_empty() {
@@ -781,6 +1061,11 @@ mod tests {
         assert_eq!(spelling(" ", false, true, false, false).unwrap(), "Alt+Space");
         assert_eq!(spelling("\u{f70b}", false, false, false, false).unwrap(), "F8");
         assert_eq!(spelling("7", true, false, true, true).unwrap(), "Ctrl+Shift+Win+7");
+        assert_eq!(spelling("!", true, true, true, false).unwrap(), "Ctrl+Alt+Shift+1");
+        assert_eq!(spelling(")", true, false, true, false).unwrap(), "Ctrl+Shift+0");
+        assert!(spelling("\u{0008}", true, false, false, false).is_err());
+        assert!(spelling("\u{0009}", true, false, false, false).is_err());
+        assert!(spelling("\u{000d}", true, false, false, false).is_err());
         assert!(spelling("k", false, false, true, false).is_err());
         assert!(spelling("\u{1b}", true, false, false, false).is_err());
     }
@@ -798,17 +1083,31 @@ mod tests {
 
     #[test]
     fn folders_inside_or_around_tracked_ones_are_refused() {
-        let home = std::env::temp_dir().join(format!("juno-settings-ui-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
+        // Use a folder outside %USERPROFILE%\AppData so the privacy guard allows tracking the test fixtures.
+        let root = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
+        let base = root.join(format!("juno-settings-ui-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let parent = base.join("parent");
+        let docs = parent.join("Docs");
+        let docs_old = docs.join("Old");
+        let docs2 = parent.join("Docs2");
         std::fs::create_dir_all(&home).unwrap();
-        track(&home, Path::new("C:\\Data\\Docs"), None).unwrap();
-        assert!(track(&home, Path::new("c:\\data\\docs"), None).unwrap_err().contains("already tracks"));
-        assert!(track(&home, Path::new("C:\\Data\\Docs\\Old"), None).unwrap_err().contains("inside"));
-        assert!(track(&home, Path::new("C:\\Data"), None).unwrap_err().contains("contains"));
-        track(&home, Path::new("C:\\Data\\Docs2"), Some(1765800000.5)).unwrap();
-        assert_eq!(tracked(&home), vec!["C:\\Data\\Docs", "C:\\Data\\Docs2"]);
-        assert_eq!(untrack(&home, 1).unwrap(), "Docs2");
-        assert_eq!(stored(&home)["folder_since"], json!({}));
-        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&docs_old).unwrap();
+        std::fs::create_dir_all(&docs2).unwrap();
+
+        if juno_core::paths::forbidden_reason(&docs, Some(&home)).is_some() {
+            assert!(track(&home, &docs, None).is_err());
+        } else {
+            track(&home, &docs, None).unwrap();
+            assert!(track(&home, &docs, None).unwrap_err().contains("already tracks"));
+            assert!(track(&home, &docs_old, None).unwrap_err().contains("inside"));
+            assert!(track(&home, &parent, None).unwrap_err().contains("contains"));
+            track(&home, &docs2, Some(1765800000.5)).unwrap();
+            assert_eq!(tracked(&home).len(), 2);
+            assert_eq!(untrack_by_key(&home, &docs2.to_string_lossy()).unwrap(), "Docs2");
+            assert_eq!(stored(&home)["folder_since"], json!({}));
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
